@@ -2,7 +2,9 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 use eframe::egui::Pos2;
 
-use crate::model::{DiskTree, SizeMetric};
+use crate::model::{
+    is_virtual_node, DiskTree, SizeMetric, VIRTUAL_FREE, VIRTUAL_UNACCOUNTED,
+};
 
 /// A single radial wedge in the concentric Sunburst chart.
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +23,7 @@ pub struct SunburstArc {
 struct SunburstKey {
     root_id: u32,
     metric: SizeMetric,
+    show_free_space: bool,
     generation: u64,
     radius_px: i32,
 }
@@ -45,11 +48,13 @@ impl SunburstCache {
         root_id: u32,
         max_radius: f32,
         metric: SizeMetric,
+        show_free_space: bool,
         generation: u64,
     ) {
         let key = SunburstKey {
             root_id,
             metric,
+            show_free_space,
             generation,
             radius_px: max_radius.round() as i32,
         };
@@ -73,6 +78,7 @@ impl SunburstCache {
                 self.hub_radius,
                 ring_thickness,
                 metric,
+                show_free_space,
                 root_id,
             );
         }
@@ -110,6 +116,7 @@ impl SunburstCache {
         hub_r: f32,
         ring_w: f32,
         metric: SizeMetric,
+        show_free_space: bool,
         top_seed: u32,
     ) {
         if depth >= max_rings || self.arcs.len() > 1500 {
@@ -120,8 +127,36 @@ impl SunburstCache {
             return;
         }
 
-        let parent_size = tree.nodes[parent_id as usize].metric_size(metric) as f64;
-        if parent_size <= 0.0 {
+        let mut items: Vec<(u32, f64)> = Vec::with_capacity(32);
+        let mut total_size: f64 = 0.0;
+        for child_id in tree.children(parent_id) {
+            let sz = tree.nodes[child_id as usize].metric_size(metric) as f64;
+            if sz <= 0.0 {
+                break;
+            }
+            items.push((child_id, sz));
+            total_size += sz;
+        }
+
+        if depth == 0 && parent_id == 0 && show_free_space {
+            let (free_b, unaccounted_b) = tree.virtual_volume_blocks(metric);
+            let mut added = false;
+            if free_b > 0 {
+                items.push((VIRTUAL_FREE, free_b as f64));
+                total_size += free_b as f64;
+                added = true;
+            }
+            if unaccounted_b > 0 {
+                items.push((VIRTUAL_UNACCOUNTED, unaccounted_b as f64));
+                total_size += unaccounted_b as f64;
+                added = true;
+            }
+            if added {
+                items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            }
+        }
+
+        if total_size <= 0.0 {
             return;
         }
 
@@ -131,22 +166,32 @@ impl SunburstCache {
         let mut cursor = start_angle;
         let min_angle = if depth == 0 { 0.014 } else { 0.020 };
 
-        for child_id in tree.children(parent_id) {
-            let node = &tree.nodes[child_id as usize];
-            let sz = node.metric_size(metric) as f64;
-            if sz <= 0.0 {
-                continue;
-            }
-            let frac = (sz / parent_size) as f32;
+        for (child_id, sz) in items {
+            let frac = (sz / total_size) as f32;
             let arc_span = span * frac;
             if arc_span < min_angle {
-                break; // sorted descending -> remaining siblings are even smaller
+                break;
             }
 
             let a0 = cursor;
             let a1 = (cursor + arc_span).min(end_angle);
             cursor = a1;
 
+            if is_virtual_node(child_id) {
+                self.arcs.push(SunburstArc {
+                    node_id: child_id,
+                    depth,
+                    angle_start: a0,
+                    angle_end: a1,
+                    r_inner,
+                    r_outer,
+                    is_dir: false,
+                    color_seed: child_id,
+                });
+                continue;
+            }
+
+            let node = &tree.nodes[child_id as usize];
             let seed = if depth == 0 { child_id } else { top_seed };
             let is_dir = node.is_dir();
 
@@ -172,6 +217,7 @@ impl SunburstCache {
                     hub_r,
                     ring_w,
                     metric,
+                    false,
                     seed,
                 );
             }

@@ -1,6 +1,6 @@
 use eframe::egui::{Pos2, Rect};
 
-use crate::model::{DiskTree, SizeMetric};
+use crate::model::{is_virtual_node, DiskTree, SizeMetric, VIRTUAL_FREE, VIRTUAL_UNACCOUNTED};
 
 /// A single rendered rectangle in the nested Squarified Cushion Treemap.
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +18,7 @@ struct LayoutKey {
     root_id: u32,
     metric: SizeMetric,
     max_depth: u8,
+    show_free_space: bool,
     generation: u64,
     min_x: i32,
     min_y: i32,
@@ -39,6 +40,7 @@ impl TreemapCache {
     }
 
     /// Ensure cached layout matches current parameters.
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_layout(
         &mut self,
         tree: &DiskTree,
@@ -46,12 +48,14 @@ impl TreemapCache {
         canvas: Rect,
         metric: SizeMetric,
         max_depth: u8,
+        show_free_space: bool,
         generation: u64,
     ) {
         let key = LayoutKey {
             root_id,
             metric,
             max_depth,
+            show_free_space,
             generation,
             min_x: canvas.min.x.round() as i32,
             min_y: canvas.min.y.round() as i32,
@@ -65,7 +69,16 @@ impl TreemapCache {
         self.tiles.clear();
         if canvas.width() >= 12.0 && canvas.height() >= 12.0 && (root_id as usize) < tree.nodes.len()
         {
-            self.layout_children(tree, root_id, canvas, metric, 0, max_depth, root_id);
+            self.layout_children(
+                tree,
+                root_id,
+                canvas,
+                metric,
+                0,
+                max_depth,
+                show_free_space,
+                root_id,
+            );
         }
         self.key = Some(key);
     }
@@ -98,6 +111,7 @@ impl TreemapCache {
         metric: SizeMetric,
         depth: u8,
         max_depth: u8,
+        show_free_space: bool,
         top_seed: u32,
     ) {
         let area_px = (bounds.width() as f64) * (bounds.height() as f64);
@@ -121,6 +135,26 @@ impl TreemapCache {
                 break;
             }
         }
+
+        // Inject synthetic `[Свободное место]` and `[Система / Недоступно]` blocks at volume root!
+        if depth == 0 && parent_id == 0 && show_free_space {
+            let (free_b, unaccounted_b) = tree.virtual_volume_blocks(metric);
+            let mut added_virtual = false;
+            if free_b > 0 {
+                items.push((VIRTUAL_FREE, free_b as f64));
+                total_val += free_b as f64;
+                added_virtual = true;
+            }
+            if unaccounted_b > 0 {
+                items.push((VIRTUAL_UNACCOUNTED, unaccounted_b as f64));
+                total_val += unaccounted_b as f64;
+                added_virtual = true;
+            }
+            if added_virtual {
+                items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            }
+        }
+
         if items.is_empty() || total_val <= 0.0 {
             return;
         }
@@ -150,6 +184,19 @@ impl TreemapCache {
             if rect.width() < 2.0 || rect.height() < 2.0 {
                 continue;
             }
+
+            if is_virtual_node(child_id) {
+                self.tiles.push(TreemapTile {
+                    node_id: child_id,
+                    rect,
+                    depth,
+                    is_dir: false,
+                    has_rendered_children: false,
+                    color_seed: child_id,
+                });
+                continue;
+            }
+
             let node = &tree.nodes[child_id as usize];
             let is_dir = node.is_dir();
             let seed = if depth == 0 { child_id } else { top_seed };
@@ -189,7 +236,16 @@ impl TreemapCache {
 
             if let Some(inner) = inner_rect {
                 let before = self.tiles.len();
-                self.layout_children(tree, child_id, inner, metric, depth + 1, max_depth, seed);
+                self.layout_children(
+                    tree,
+                    child_id,
+                    inner,
+                    metric,
+                    depth + 1,
+                    max_depth,
+                    false,
+                    seed,
+                );
                 if self.tiles.len() > before {
                     self.tiles[tile_idx].has_rendered_children = true;
                 }
@@ -316,7 +372,7 @@ mod tests {
 
         let canvas = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 600.0));
         let mut cache = TreemapCache::default();
-        cache.ensure_layout(&tree, 0, canvas, SizeMetric::Logical, 2, 1);
+        cache.ensure_layout(&tree, 0, canvas, SizeMetric::Logical, 2, false, 1);
 
         // Expect container FolderA + nested f1 & f2 + sibling f3
         assert_eq!(cache.tiles.len(), 4);

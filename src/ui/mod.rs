@@ -1,4 +1,5 @@
 pub mod analytics_bar;
+pub mod cleanup_view;
 pub mod fonts;
 pub mod remote_modal;
 pub mod sunburst_view;
@@ -13,8 +14,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::model::{
-    format_bytes, format_bytes_short, format_count, format_duration, format_speed, DiskTree,
-    FileCategory, SizeMetric, NONE,
+    analyze_cleanup, format_bytes, format_bytes_short, format_count, format_duration, format_speed,
+    CleanupReport, CleanupSafety, DiskTree, FileCategory, SizeMetric, NONE,
 };
 use crate::scanner::remote::{enumerate_local_drives, DriveInfo};
 use crate::scanner::shell::{
@@ -28,6 +29,7 @@ use crate::viz::{
 };
 
 use analytics_bar::{show_category_strip, show_top_files_view};
+use cleanup_view::show_cleanup_view;
 use remote_modal::RemoteDialogState;
 use sunburst_view::{show_sunburst_canvas, SunburstViewParams};
 use tree_panel::show_tree_panel;
@@ -41,6 +43,7 @@ enum ViewMode {
     Treemap,
     Sunburst,
     TopFiles,
+    Cleanup,
 }
 
 struct Toast {
@@ -56,9 +59,12 @@ pub struct DiskPulseApp {
     view_mode: ViewMode,
     size_metric: SizeMetric,
     treemap_depth: u8,
+    show_free_space: bool,
     show_sidebar: bool,
     search_query: String,
     filter_category: Option<FileCategory>,
+    cleanup_report: CleanupReport,
+    cleanup_filter: Option<CleanupSafety>,
 
     // Environment
     is_admin: bool,
@@ -110,9 +116,12 @@ impl DiskPulseApp {
             view_mode: ViewMode::Treemap,
             size_metric: SizeMetric::Logical,
             treemap_depth: 2,
+            show_free_space: true,
             show_sidebar: true,
             search_query: String::new(),
             filter_category: None,
+            cleanup_report: CleanupReport::default(),
+            cleanup_filter: None,
             is_admin,
             drives,
             last_mem_poll: Instant::now(),
@@ -188,6 +197,8 @@ impl DiskPulseApp {
         self.expanded_tree_nodes.clear();
         self.filter_category = None;
         self.search_query.clear();
+        self.cleanup_report = CleanupReport::default();
+        self.cleanup_filter = None;
         self.zoom_transition = None;
         self.live_morph.reset();
         self.treemap_cache.invalidate();
@@ -344,6 +355,7 @@ impl DiskPulseApp {
                 }
 
                 tree.sort_children_by(self.size_metric);
+                self.cleanup_report = analyze_cleanup(tree, self.size_metric);
                 self.tree_generation += 1;
                 self.treemap_cache.invalidate();
                 self.sunburst_cache.invalidate();
@@ -457,20 +469,45 @@ impl DiskPulseApp {
                         ui.separator();
 
                         // View mode switcher (uniform BAR_BTN_H height!)
+                        let cleanup_gb = self.cleanup_report.total_bytes();
+                        let cleanup_full = if cleanup_gb >= 100 * 1024 * 1024 && !compact {
+                            format!("✦ Очистка ({})", format_bytes_short(cleanup_gb))
+                        } else {
+                            "✦ Очистка".to_owned()
+                        };
                         for (mode, full_lbl, short_lbl) in [
-                            (ViewMode::Treemap, "⊞ Плитки", "⊞"),
-                            (ViewMode::Sunburst, "◎ Кольца", "◎"),
-                            (ViewMode::TopFiles, "★ Топ", "★"),
+                            (ViewMode::Treemap, "⊞ Плитки".to_owned(), "⊞"),
+                            (ViewMode::Sunburst, "◎ Кольца".to_owned(), "◎"),
+                            (ViewMode::TopFiles, "★ Топ".to_owned(), "★"),
+                            (ViewMode::Cleanup, cleanup_full, "✦"),
                         ] {
                             let active = self.view_mode == mode;
+                            let is_cleanup_highlight =
+                                mode == ViewMode::Cleanup && !active && cleanup_gb >= 512 * 1024 * 1024;
                             let b = egui::Button::new(
-                                egui::RichText::new(if compact { short_lbl } else { full_lbl })
-                                    .size(12.0)
-                                    .color(if active { Color32::WHITE } else { tokens.text_secondary }),
+                                egui::RichText::new(if compact {
+                                    short_lbl.to_owned()
+                                } else {
+                                    full_lbl.clone()
+                                })
+                                .size(12.0)
+                                .color(if active {
+                                    Color32::WHITE
+                                } else if is_cleanup_highlight {
+                                    tokens.success
+                                } else {
+                                    tokens.text_secondary
+                                }),
                             )
-                            .fill(if active { tokens.accent } else { tokens.bg_elevated })
+                            .fill(if active {
+                                tokens.accent
+                            } else if is_cleanup_highlight {
+                                Color32::from_rgba_unmultiplied(56, 201, 134, 24)
+                            } else {
+                                tokens.bg_elevated
+                            })
                             .min_size(Vec2::new(if compact { 32.0 } else { 0.0 }, BAR_BTN_H));
-                            if ui.add(b).on_hover_text(full_lbl).clicked() {
+                            if ui.add(b).on_hover_text(&full_lbl).clicked() {
                                 self.view_mode = mode;
                             }
                         }
@@ -585,6 +622,7 @@ impl DiskPulseApp {
             };
             if let Some(ref mut tree) = self.tree {
                 tree.sort_children_by(self.size_metric);
+                self.cleanup_report = analyze_cleanup(tree, self.size_metric);
                 self.tree_generation += 1;
                 self.treemap_cache.invalidate();
                 self.sunburst_cache.invalidate();
@@ -772,12 +810,17 @@ impl DiskPulseApp {
             )
             .show(ctx, |ui| {
                 let total_w = ui.available_width();
-                let right_w: f32 = if self.view_mode == ViewMode::Treemap {
-                    315.0
-                } else {
-                    175.0
-                };
-                let left_w = (total_w - right_w - 10.0).max(200.0);
+                let can_show_free_toggle = tree.is_volume_root
+                    && self.current_root == 0
+                    && matches!(self.view_mode, ViewMode::Treemap | ViewMode::Sunburst);
+                let mut right_w: f32 = 175.0;
+                if self.view_mode == ViewMode::Treemap {
+                    right_w += 150.0;
+                }
+                if can_show_free_toggle {
+                    right_w += 96.0;
+                }
+                let left_w = (total_w - right_w - 10.0).max(180.0);
 
                 ui.horizontal(|ui| {
                     // Left zone: pixel-centered vector navigation buttons + strictly-clipped scrollable breadcrumbs
@@ -890,6 +933,39 @@ impl DiskPulseApp {
                                     .size(11.0)
                                     .color(tokens.text_muted),
                             );
+                        }
+
+                        if can_show_free_toggle {
+                            ui.separator();
+                            let active = self.show_free_space;
+                            let btn = egui::Button::new(
+                                egui::RichText::new("Свободно")
+                                    .size(11.5)
+                                    .color(if active {
+                                        tokens.success
+                                    } else {
+                                        tokens.text_muted
+                                    }),
+                            )
+                            .fill(if active {
+                                Color32::from_rgba_unmultiplied(56, 201, 134, 28)
+                            } else {
+                                tokens.bg_elevated
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { tokens.success } else { tokens.border },
+                            ))
+                            .min_size(Vec2::new(0.0, BAR_BTN_H));
+                            if ui
+                                .add(btn)
+                                .on_hover_text("Показать / скрыть блоки «Свободное место» и «Система / Недоступно» на карте диска")
+                                .clicked()
+                            {
+                                self.show_free_space = !self.show_free_space;
+                                self.treemap_cache.invalidate();
+                                self.sunburst_cache.invalidate();
+                            }
                         }
                     });
                 });
@@ -1525,6 +1601,7 @@ impl eframe::App for DiskPulseApp {
                             .filter(|&id| id != restored_root)
                             .collect();
 
+                        self.cleanup_report = analyze_cleanup(&new_tree, self.size_metric);
                         self.tree = Some(new_tree);
                         self.tree_generation += 1;
                         self.current_root = restored_root;
@@ -1560,6 +1637,9 @@ impl eframe::App for DiskPulseApp {
                         self.current_root = 0;
                         self.back_stack.clear();
                         self.forward_stack.clear();
+                    }
+                    if self.view_mode == ViewMode::Cleanup {
+                        self.cleanup_report = analyze_cleanup(&live_tree, self.size_metric);
                     }
                     self.tree = Some(live_tree);
                     self.is_live_preview = true;
@@ -1688,6 +1768,7 @@ impl eframe::App for DiskPulseApp {
                                 external_hover: self.hovered_node,
                                 filter_category: self.filter_category,
                                 search_query: &self.search_query,
+                                show_free_space: self.show_free_space,
                                 is_live_scanning: self.is_live_preview,
                             };
                             let (acts, animating) = show_treemap_canvas(
@@ -1712,6 +1793,7 @@ impl eframe::App for DiskPulseApp {
                                 external_hover: self.hovered_node,
                                 filter_category: self.filter_category,
                                 search_query: &self.search_query,
+                                show_free_space: self.show_free_space,
                                 is_live_scanning: self.is_live_preview,
                             };
                             let acts = show_sunburst_canvas(ui, &mut self.sunburst_cache, &params);
@@ -1726,6 +1808,21 @@ impl eframe::App for DiskPulseApp {
                                 &tokens,
                             );
                             collected_actions.extend(acts);
+                        }
+                        ViewMode::Cleanup => {
+                            let (acts, jump_map) = show_cleanup_view(
+                                ui,
+                                tree_ref,
+                                &self.cleanup_report,
+                                self.size_metric,
+                                &mut self.cleanup_filter,
+                                self.is_live_preview,
+                                &tokens,
+                            );
+                            collected_actions.extend(acts);
+                            if jump_map {
+                                self.view_mode = ViewMode::Treemap;
+                            }
                         }
                     }
                 }

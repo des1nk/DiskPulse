@@ -3,7 +3,10 @@ use eframe::egui::{
     Vec2,
 };
 
-use crate::model::{format_bytes, format_bytes_short, format_count, DiskTree, FileCategory, SizeMetric};
+use crate::model::{
+    format_bytes, format_bytes_short, format_count, is_virtual_node, DiskTree, FileCategory,
+    SizeMetric, VIRTUAL_FREE,
+};
 use crate::viz::{
     category_color, darken, lighten, palette::folder_container_color, with_alpha, HoverTracker,
     LiveTileMorph, ThemeMode, ThemeTokens, TreemapCache, ZoomTransition,
@@ -34,6 +37,7 @@ pub struct TreemapViewParams<'a> {
     pub external_hover: Option<u32>,
     pub filter_category: Option<FileCategory>,
     pub search_query: &'a str,
+    pub show_free_space: bool,
     pub is_live_scanning: bool,
 }
 
@@ -62,6 +66,7 @@ pub fn show_treemap_canvas(
         canvas_rect,
         params.metric,
         params.max_depth,
+        params.show_free_space,
         params.generation,
     );
 
@@ -100,13 +105,15 @@ pub fn show_treemap_canvas(
     // Handle left click -> drill into folder or select file (works BOTH live during scan AND after!)
     if response.clicked() {
         if let Some(tile) = hovered_tile {
-            if tile.is_dir {
-                actions.push(CanvasAction::DrillDown {
-                    node_id: tile.node_id,
-                    origin_rect: Some(tile.rect),
-                });
-            } else {
-                actions.push(CanvasAction::Select(tile.node_id));
+            if !is_virtual_node(tile.node_id) {
+                if tile.is_dir {
+                    actions.push(CanvasAction::DrillDown {
+                        node_id: tile.node_id,
+                        origin_rect: Some(tile.rect),
+                    });
+                } else {
+                    actions.push(CanvasAction::Select(tile.node_id));
+                }
             }
         }
     }
@@ -114,7 +121,7 @@ pub fn show_treemap_canvas(
     // Handle double click on file -> reveal in Explorer
     if response.double_clicked() {
         if let Some(tile) = hovered_tile {
-            if !tile.is_dir {
+            if !is_virtual_node(tile.node_id) && !tile.is_dir {
                 actions.push(CanvasAction::RevealInExplorer(tile.node_id));
             }
         }
@@ -125,7 +132,8 @@ pub fn show_treemap_canvas(
         cache.context_target = response
             .interact_pointer_pos()
             .and_then(|p| cache.hit_test(p))
-            .map(|t| t.node_id);
+            .map(|t| t.node_id)
+            .filter(|&id| !is_virtual_node(id));
     }
     let context_target_id = cache.context_target;
     let tiles = &cache.tiles;
@@ -188,6 +196,22 @@ pub fn show_treemap_canvas(
             || screen_rect.width() < 2.0
             || screen_rect.height() < 2.0
         {
+            continue;
+        }
+
+        // Render synthetic `[Свободное место]` and `[Система / Недоступно]` blocks cleanly!
+        if is_virtual_node(tile.node_id) {
+            paint_virtual_tile(
+                &painter,
+                screen_rect,
+                tile.node_id,
+                params.tree,
+                params.metric,
+                highlight_node == Some(tile.node_id),
+                params.is_live_scanning,
+                zoom_alpha,
+                params.tokens,
+            );
             continue;
         }
 
@@ -460,6 +484,11 @@ pub fn paint_rich_tooltip(
     metric: SizeMetric,
     tokens: &ThemeTokens,
 ) {
+    if is_virtual_node(node_id) {
+        paint_virtual_tooltip(ui, bounds, pointer, tree, node_id, metric, tokens);
+        return;
+    }
+
     let node = &tree.nodes[node_id as usize];
     let name = tree.node_name(node_id);
     let full_path = tree.full_path(node_id);
@@ -685,4 +714,230 @@ fn elide_middle(text: &str, max_chars: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Render hatched virtual tile for `[Свободное место]` or `[Система / Недоступно]`.
+#[allow(clippy::too_many_arguments)]
+fn paint_virtual_tile(
+    painter: &egui::Painter,
+    rect: Rect,
+    node_id: u32,
+    tree: &DiskTree,
+    metric: SizeMetric,
+    is_hovered: bool,
+    is_live_scanning: bool,
+    zoom_alpha: f32,
+    tokens: &ThemeTokens,
+) {
+    let (free_b, unaccounted_b) = tree.virtual_volume_blocks(metric);
+    let is_free = node_id == VIRTUAL_FREE;
+    let bytes = if is_free { free_b } else { unaccounted_b };
+    let vol_total = tree.volume_total_bytes.unwrap_or(1).max(1) as f64;
+    let pct = (bytes as f64 / vol_total) * 100.0;
+    let unacc_label = if is_live_scanning {
+        "Сканируется..."
+    } else {
+        "Система / Недоступно"
+    };
+
+    let (base_fill, hatch_col, border_col, title_col, title) = if is_free {
+        match tokens.mode {
+            ThemeMode::Dark => (
+                Color32::from_rgb(19, 32, 34),
+                Color32::from_rgba_unmultiplied(56, 201, 134, 24),
+                Color32::from_rgba_unmultiplied(56, 201, 134, 105),
+                Color32::from_rgb(138, 224, 182),
+                "Свободное место",
+            ),
+            ThemeMode::Light => (
+                Color32::from_rgb(230, 247, 239),
+                Color32::from_rgba_unmultiplied(26, 158, 99, 28),
+                Color32::from_rgba_unmultiplied(26, 158, 99, 120),
+                Color32::from_rgb(20, 122, 76),
+                "Свободное место",
+            ),
+        }
+    } else {
+        match tokens.mode {
+            ThemeMode::Dark => (
+                Color32::from_rgb(33, 31, 38),
+                Color32::from_rgba_unmultiplied(245, 178, 66, 24),
+                Color32::from_rgba_unmultiplied(245, 178, 66, 95),
+                Color32::from_rgb(235, 193, 118),
+                unacc_label,
+            ),
+            ThemeMode::Light => (
+                Color32::from_rgb(248, 241, 228),
+                Color32::from_rgba_unmultiplied(212, 132, 22, 26),
+                Color32::from_rgba_unmultiplied(212, 132, 22, 115),
+                Color32::from_rgb(156, 98, 16),
+                unacc_label,
+            ),
+        }
+    };
+
+    let fill = if is_hovered {
+        lighten(base_fill, 0.08)
+    } else {
+        base_fill
+    };
+    let rounding = CornerRadius::same(5);
+    painter.rect_filled(rect, rounding, with_alpha(fill, (255.0 * zoom_alpha) as u8));
+
+    // Crisp clipped diagonal hatching pattern
+    let clipped_painter = painter.with_clip_rect(rect.shrink(1.0));
+    let step = 14.0_f32;
+    let span = rect.width() + rect.height();
+    let mut d = 0.0_f32;
+    let stroke = Stroke::new(1.1_f32, with_alpha(hatch_col, (hatch_col.a() as f32 * zoom_alpha) as u8));
+    while d < span {
+        let p0 = Pos2::new(rect.min.x + d, rect.min.y);
+        let p1 = Pos2::new(rect.min.x, rect.min.y + d);
+        clipped_painter.line_segment([p0, p1], stroke);
+        d += step;
+    }
+
+    painter.rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.2_f32, border_col),
+        StrokeKind::Inside,
+    );
+
+    if rect.width() >= 70.0 && rect.height() >= 30.0 {
+        let center = rect.center();
+        let font_sz = if rect.width() >= 160.0 && rect.height() >= 64.0 {
+            13.5
+        } else {
+            11.0
+        };
+        let label = elide_text(title, rect.width() - 16.0, font_sz);
+        if rect.height() >= 48.0 {
+            painter.text(
+                Pos2::new(center.x, center.y - font_sz * 0.65),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(font_sz),
+                title_col,
+            );
+            painter.text(
+                Pos2::new(center.x, center.y + font_sz * 0.65),
+                Align2::CENTER_CENTER,
+                format!("{} ({pct:.1}%)", format_bytes_short(bytes)),
+                FontId::monospace((font_sz - 1.0).max(9.5)),
+                with_alpha(title_col, 215),
+            );
+        } else {
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                format!("{label}  {}", format_bytes_short(bytes)),
+                FontId::proportional(font_sz),
+                title_col,
+            );
+        }
+    }
+}
+
+fn paint_virtual_tooltip(
+    ui: &egui::Ui,
+    bounds: Rect,
+    pointer: Pos2,
+    tree: &DiskTree,
+    node_id: u32,
+    metric: SizeMetric,
+    tokens: &ThemeTokens,
+) {
+    let (free_b, unaccounted_b) = tree.virtual_volume_blocks(metric);
+    let vol_total = tree.volume_total_bytes.unwrap_or(1).max(1);
+    let is_free = node_id == VIRTUAL_FREE;
+    let bytes = if is_free { free_b } else { unaccounted_b };
+    let pct = (bytes as f64 / vol_total as f64) * 100.0;
+
+    let card_w = 330.0f32.min(bounds.width() - 24.0);
+    let card_h = if is_free { 92.0 } else { 114.0 };
+    let mut x = pointer.x + 16.0;
+    let mut y = pointer.y + 18.0;
+    if x + card_w > bounds.max.x - 8.0 {
+        x = (pointer.x - card_w - 14.0).max(bounds.min.x + 8.0);
+    }
+    if y + card_h > bounds.max.y - 8.0 {
+        y = (pointer.y - card_h - 14.0).max(bounds.min.y + 8.0);
+    }
+    let card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("diskpulse_canvas_tooltip"),
+    ));
+
+    painter.rect_filled(
+        card_rect.translate(Vec2::new(0.0, 4.0)).expand(2.0),
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 85),
+    );
+    painter.rect_filled(card_rect, CornerRadius::same(8), tokens.tooltip_bg);
+    painter.rect_stroke(
+        card_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, tokens.border_strong),
+        StrokeKind::Inside,
+    );
+
+    let pad = 11.0;
+    let dot_col = if is_free { tokens.success } else { tokens.warning };
+    painter.circle_filled(Pos2::new(card_rect.min.x + pad + 4.0, card_rect.min.y + pad + 7.0), 4.5, dot_col);
+    painter.text(
+        Pos2::new(card_rect.min.x + pad + 15.0, card_rect.min.y + pad + 7.0),
+        Align2::LEFT_CENTER,
+        if is_free { "Свободное место на томе" } else { "Система / Недоступно" },
+        FontId::proportional(13.0),
+        tokens.text_primary,
+    );
+    painter.text(
+        Pos2::new(card_rect.max.x - pad, card_rect.min.y + pad + 7.0),
+        Align2::RIGHT_CENTER,
+        format!("{pct:.1}% тома"),
+        FontId::monospace(11.0),
+        dot_col,
+    );
+
+    let div_y = card_rect.min.y + pad + 24.0;
+    painter.add(Shape::line_segment(
+        [Pos2::new(card_rect.min.x + pad, div_y), Pos2::new(card_rect.max.x - pad, div_y)],
+        Stroke::new(1.0_f32, tokens.border),
+    ));
+
+    painter.text(
+        Pos2::new(card_rect.min.x + pad, div_y + 16.0),
+        Align2::LEFT_CENTER,
+        format!("Объём: {} из {}", format_bytes(bytes), format_bytes(vol_total)),
+        FontId::proportional(12.0),
+        tokens.text_primary,
+    );
+
+    if is_free {
+        let used = vol_total.saturating_sub(free_b);
+        painter.text(
+            Pos2::new(card_rect.min.x + pad, div_y + 35.0),
+            Align2::LEFT_CENTER,
+            format!("Занято на диске: {} ({:.1}%)", format_bytes(used), (used as f64 / vol_total as f64) * 100.0),
+            FontId::proportional(11.0),
+            tokens.text_secondary,
+        );
+    } else {
+        painter.text(
+            Pos2::new(card_rect.min.x + pad, div_y + 35.0),
+            Align2::LEFT_CENTER,
+            "Защищённые папки, теневые копии (VSS), $Recycle.Bin, NTFS.",
+            FontId::proportional(10.8),
+            tokens.text_secondary,
+        );
+        painter.text(
+            Pos2::new(card_rect.min.x + pad, div_y + 52.0),
+            Align2::LEFT_CENTER,
+            "Совет: нажмите «⚡ MFT (Админ)» для полного доступа.",
+            FontId::proportional(10.8),
+            tokens.warning,
+        );
+    }
 }

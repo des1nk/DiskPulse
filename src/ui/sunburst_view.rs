@@ -2,7 +2,9 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Sense, Shape, Stroke, Vec2,
 };
 
-use crate::model::{format_bytes, format_count, DiskTree, FileCategory, SizeMetric};
+use crate::model::{
+    format_bytes, format_count, is_virtual_node, DiskTree, FileCategory, SizeMetric, VIRTUAL_FREE,
+};
 use crate::viz::{
     category_color, darken, lighten, palette::folder_container_color, with_alpha, SunburstCache,
     ThemeMode, ThemeTokens,
@@ -20,6 +22,7 @@ pub struct SunburstViewParams<'a> {
     pub external_hover: Option<u32>,
     pub filter_category: Option<FileCategory>,
     pub search_query: &'a str,
+    pub show_free_space: bool,
     pub is_live_scanning: bool,
 }
 
@@ -44,6 +47,7 @@ pub fn show_sunburst_canvas(
         params.current_root,
         max_radius,
         params.metric,
+        params.show_free_space,
         params.generation,
     );
 
@@ -61,13 +65,15 @@ pub fn show_sunburst_canvas(
 
     if response.clicked() {
         if let Some(arc) = hovered_arc {
-            if arc.is_dir {
-                actions.push(CanvasAction::DrillDown {
-                    node_id: arc.node_id,
-                    origin_rect: None,
-                });
-            } else {
-                actions.push(CanvasAction::Select(arc.node_id));
+            if !is_virtual_node(arc.node_id) {
+                if arc.is_dir {
+                    actions.push(CanvasAction::DrillDown {
+                        node_id: arc.node_id,
+                        origin_rect: None,
+                    });
+                } else {
+                    actions.push(CanvasAction::Select(arc.node_id));
+                }
             }
         } else if hovered_hub && params.current_root != 0 {
             actions.push(CanvasAction::GoUp);
@@ -79,7 +85,8 @@ pub fn show_sunburst_canvas(
         cache.context_target = response
             .interact_pointer_pos()
             .and_then(|p| cache.hit_test(p, center))
-            .map(|a| a.node_id);
+            .map(|a| a.node_id)
+            .filter(|&id| !is_virtual_node(id));
     }
     let context_target = cache.context_target;
     let arcs = &cache.arcs;
@@ -108,10 +115,44 @@ pub fn show_sunburst_canvas(
 
     // Paint all radial wedges
     for arc in arcs {
-        let node = &params.tree.nodes[arc.node_id as usize];
-        let name = params.tree.node_name(arc.node_id);
         let is_hov = highlight_node == Some(arc.node_id);
         let is_sel = params.selected_node == Some(arc.node_id);
+
+        if is_virtual_node(arc.node_id) {
+            let is_free = arc.node_id == VIRTUAL_FREE;
+            let mut col = if is_free {
+                Color32::from_rgba_unmultiplied(56, 201, 134, 65)
+            } else {
+                Color32::from_rgba_unmultiplied(245, 178, 66, 75)
+            };
+            if is_hov {
+                col = lighten(col, 0.2);
+            }
+            let r_out = if is_hov { arc.r_outer + 5.0 } else { arc.r_outer };
+            let stroke = if is_hov {
+                Stroke::new(1.8_f32, Color32::WHITE)
+            } else {
+                Stroke::new(1.0_f32, params.tokens.bg_app)
+            };
+            paint_annular_wedge(&painter, center, arc.r_inner, r_out, arc.angle_start, arc.angle_end, col, stroke);
+            let span = arc.angle_end - arc.angle_start;
+            if span >= 0.34 {
+                let mid_a = (arc.angle_start + arc.angle_end) * 0.5;
+                let mid_r = (arc.r_inner + r_out) * 0.5;
+                let pos = Pos2::new(center.x + mid_a.cos() * mid_r, center.y + mid_a.sin() * mid_r);
+                painter.text(
+                    pos,
+                    Align2::CENTER_CENTER,
+                    if is_free { "Свободно" } else { "Система" },
+                    FontId::proportional(10.5),
+                    params.tokens.text_primary,
+                );
+            }
+            continue;
+        }
+
+        let node = &params.tree.nodes[arc.node_id as usize];
+        let name = params.tree.node_name(arc.node_id);
 
         let matches_filter = if !has_filter {
             true
@@ -197,35 +238,49 @@ pub fn show_sunburst_canvas(
 
     // Center hub info (shows hovered item live, or current root folder)
     let display_id = highlight_node.unwrap_or(params.current_root);
-    let disp_node = &params.tree.nodes[display_id as usize];
-    let disp_name = params.tree.node_name(display_id);
     let max_hub_w = cache.hub_radius * 1.65;
+    let (hub_title, hub_size_str, hub_sub) = if is_virtual_node(display_id) {
+        let (free_b, unacc_b) = params.tree.virtual_volume_blocks(params.metric);
+        if display_id == VIRTUAL_FREE {
+            ("Свободно".to_owned(), format_bytes(free_b), "Свободное место".to_owned())
+        } else {
+            ("Система".to_owned(), format_bytes(unacc_b), "Недоступно / VSS".to_owned())
+        }
+    } else {
+        let disp_node = &params.tree.nodes[display_id as usize];
+        let disp_name = params.tree.node_name(display_id);
+        let sub = if hovered_hub && params.current_root != 0 {
+            "⬆ Клик — наверх".to_owned()
+        } else if disp_node.is_dir() {
+            format!("{} файлов", format_count(disp_node.file_count as u64))
+        } else {
+            disp_node.category().label().to_owned()
+        };
+        (
+            elide_text(disp_name, max_hub_w, 12.5),
+            format_bytes(disp_node.metric_size(params.metric)),
+            sub,
+        )
+    };
 
     painter.text(
         Pos2::new(center.x, center.y - 16.0),
         Align2::CENTER_CENTER,
-        elide_text(disp_name, max_hub_w, 12.5),
+        hub_title,
         FontId::proportional(12.5),
         params.tokens.text_primary,
     );
     painter.text(
         Pos2::new(center.x, center.y + 3.0),
         Align2::CENTER_CENTER,
-        format_bytes(disp_node.metric_size(params.metric)),
+        hub_size_str,
         FontId::monospace(14.0),
         params.tokens.accent,
     );
-    let sub_hint = if hovered_hub && params.current_root != 0 {
-        "⬆ Клик — наверх".to_owned()
-    } else if disp_node.is_dir() {
-        format!("{} файлов", format_count(disp_node.file_count as u64))
-    } else {
-        disp_node.category().label().to_owned()
-    };
     painter.text(
         Pos2::new(center.x, center.y + 21.0),
         Align2::CENTER_CENTER,
-        sub_hint,
+        hub_sub,
         FontId::proportional(10.5),
         params.tokens.text_muted,
     );

@@ -3,6 +3,17 @@ use rustc_hash::FxHashMap;
 /// Sentinel value representing no node index in compact `u32` handles.
 pub const NONE: u32 = u32::MAX;
 
+/// Synthetic virtual tile ID for free disk space (only used in layout visualization, never stored in `nodes`).
+pub const VIRTUAL_FREE: u32 = u32::MAX - 1;
+
+/// Synthetic virtual tile ID for unaccounted/inaccessible volume space (VSS, protected folders, NTFS overhead).
+pub const VIRTUAL_UNACCOUNTED: u32 = u32::MAX - 2;
+
+#[inline]
+pub fn is_virtual_node(id: u32) -> bool {
+    id == VIRTUAL_FREE || id == VIRTUAL_UNACCOUNTED
+}
+
 /// Which size metric to visualize and sort by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SizeMetric {
@@ -259,6 +270,8 @@ pub struct DiskTree {
     pub volume_total_bytes: Option<u64>,
     /// Volume free bytes (if known).
     pub volume_free_bytes: Option<u64>,
+    /// True if `root_path` represents a full volume root (`C:\` or `\\HOST\C$`), eligible for Free/Unaccounted tiles.
+    pub is_volume_root: bool,
     /// Total folders where access was denied (non-admin local or restricted remote shares).
     pub access_denied_count: u64,
     /// Name of engine that produced this tree.
@@ -269,6 +282,7 @@ pub struct DiskTree {
 
 impl DiskTree {
     pub fn new(root_path: String, estimated_nodes: usize) -> Self {
+        let is_volume_root = detect_is_volume_root(&root_path);
         let mut tree = Self {
             root_path: root_path.clone(),
             nodes: Vec::with_capacity(estimated_nodes.max(1024)),
@@ -280,6 +294,7 @@ impl DiskTree {
             largest_files: Vec::new(),
             volume_total_bytes: None,
             volume_free_bytes: None,
+            is_volume_root,
             access_denied_count: 0,
             engine_name: String::new(),
             scan_duration_secs: 0.0,
@@ -499,6 +514,7 @@ impl DiskTree {
             largest_files: Vec::new(),
             volume_total_bytes: self.volume_total_bytes,
             volume_free_bytes: self.volume_free_bytes,
+            is_volume_root: self.is_volume_root,
             access_denied_count: self.access_denied_count,
             engine_name: self.engine_name.clone(),
             scan_duration_secs: self.scan_duration_secs,
@@ -518,6 +534,24 @@ impl DiskTree {
             cat_stats[c].count += 1;
         }
         self.category_stats = cat_stats;
+    }
+
+    /// Compute synthetic `(free_bytes, unaccounted_used_bytes)` for full volume root visualizations.
+    /// Returns `(0, 0)` when scanning a subfolder or when volume capacity is unavailable.
+    pub fn virtual_volume_blocks(&self, metric: SizeMetric) -> (u64, u64) {
+        if !self.is_volume_root {
+            return (0, 0);
+        }
+        let (Some(vol_total), Some(vol_free)) = (self.volume_total_bytes, self.volume_free_bytes)
+        else {
+            return (0, 0);
+        };
+        let vol_used = vol_total.saturating_sub(vol_free);
+        let scanned = self.nodes.first().map(|n| n.metric_size(metric)).unwrap_or(0);
+        let raw_diff = vol_used.saturating_sub(scanned);
+        let threshold = (64 * 1024 * 1024u64).max((vol_total as f64 * 0.004) as u64);
+        let unaccounted = if raw_diff >= threshold { raw_diff } else { 0 };
+        (vol_free, unaccounted)
     }
 
     /// Approximate RAM footprint of this DiskTree in bytes.
@@ -785,6 +819,19 @@ impl<'a> Iterator for ChildIter<'a> {
         self.cur = self.nodes[id as usize].next_sibling;
         Some(id)
     }
+}
+
+#[inline]
+fn detect_is_volume_root(path: &str) -> bool {
+    let trimmed = path.trim().trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return true;
+    }
+    if let Some(unc) = trimmed.strip_prefix(r"\\") {
+        // `\\HOST\C$` has exactly 2 non-empty segments
+        return unc.split('\\').filter(|s| !s.is_empty()).count() == 2;
+    }
+    false
 }
 
 #[inline]

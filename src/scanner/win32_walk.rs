@@ -438,8 +438,11 @@ fn compute_allocated_size(
     if (attrs & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN)) != 0 {
         return 0;
     }
-    // Sparse or NTFS-compressed file on local disk: query true physical compressed size
-    if !is_remote && (attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0 {
+    // Sparse or NTFS-compressed file on local disk (>= 64 KB to avoid syscall overhead on tiny WinSxS files)
+    if !is_remote
+        && logical_size >= 64 * 1024
+        && (attrs & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0
+    {
         let mut full = String::with_capacity(dir_path.len() + 1 + file_name.len() + 4);
         if !dir_path.starts_with(r"\\?\") {
             full.push_str(r"\\?\");
