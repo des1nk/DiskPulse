@@ -1,0 +1,1762 @@
+pub mod analytics_bar;
+pub mod fonts;
+pub mod remote_modal;
+pub mod sunburst_view;
+pub mod tree_panel;
+pub mod treemap_view;
+pub mod widgets;
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
+
+use crate::model::{
+    format_bytes, format_bytes_short, format_count, format_duration, format_speed, DiskTree,
+    FileCategory, SizeMetric, NONE,
+};
+use crate::scanner::remote::{enumerate_local_drives, DriveInfo};
+use crate::scanner::shell::{
+    current_process_memory_bytes, is_elevated, move_to_recycle_bin, open_in_terminal,
+    pick_folder_dialog, relaunch_as_admin, reveal_in_explorer, save_csv_dialog, show_properties,
+};
+use crate::scanner::{ActiveScan, ScanStatus, ScanTarget};
+use crate::viz::{
+    HoverTracker, LiveTileMorph, SunburstCache, ThemeMode, ThemeTokens, TreemapCache,
+    ZoomDirection, ZoomTransition,
+};
+
+use analytics_bar::{show_category_strip, show_top_files_view};
+use remote_modal::RemoteDialogState;
+use sunburst_view::{show_sunburst_canvas, SunburstViewParams};
+use tree_panel::show_tree_panel;
+use treemap_view::{show_treemap_canvas, CanvasAction, TreemapViewParams};
+use widgets::{
+    depth_pill_button, drive_pill_button, vector_icon_button, VectorIcon, BAR_BTN_H,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Treemap,
+    Sunburst,
+    TopFiles,
+}
+
+struct Toast {
+    message: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
+pub struct DiskPulseApp {
+    // Theme & UI state
+    theme_mode: ThemeMode,
+    theme_dirty: bool,
+    view_mode: ViewMode,
+    size_metric: SizeMetric,
+    treemap_depth: u8,
+    show_sidebar: bool,
+    search_query: String,
+    filter_category: Option<FileCategory>,
+
+    // Environment
+    is_admin: bool,
+    drives: Vec<DriveInfo>,
+    last_mem_poll: Instant,
+    process_ram_bytes: u64,
+
+    // Active scan & loaded tree
+    active_scan: Option<ActiveScan>,
+    last_target: Option<ScanTarget>,
+    tree: Option<Box<DiskTree>>,
+    is_live_preview: bool,
+    tree_generation: u64,
+
+    // Navigation & selection
+    current_root: u32,
+    back_stack: Vec<u32>,
+    forward_stack: Vec<u32>,
+    selected_node: Option<u32>,
+    hovered_node: Option<u32>,
+    expanded_tree_nodes: HashSet<u32>,
+
+    // Visualization caches & motion physics
+    treemap_cache: TreemapCache,
+    sunburst_cache: SunburstCache,
+    zoom_transition: Option<ZoomTransition>,
+    hover_tracker: HoverTracker,
+    live_morph: LiveTileMorph,
+
+    // Modals & transient feedback
+    remote_dialog: RemoteDialogState,
+    pending_delete_node: Option<u32>,
+    toast: Option<Toast>,
+}
+
+impl DiskPulseApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<String>) -> Self {
+        fonts::configure_fonts(&cc.egui_ctx);
+        let theme_mode = ThemeMode::Dark;
+        let tokens = ThemeTokens::from_mode(theme_mode);
+        fonts::apply_theme(&cc.egui_ctx, &tokens);
+
+        let is_admin = is_elevated();
+        let drives = enumerate_local_drives();
+
+        let mut app = Self {
+            theme_mode,
+            theme_dirty: false,
+            view_mode: ViewMode::Treemap,
+            size_metric: SizeMetric::Logical,
+            treemap_depth: 2,
+            show_sidebar: true,
+            search_query: String::new(),
+            filter_category: None,
+            is_admin,
+            drives,
+            last_mem_poll: Instant::now(),
+            process_ram_bytes: current_process_memory_bytes(),
+            active_scan: None,
+            last_target: None,
+            tree: None,
+            is_live_preview: false,
+            tree_generation: 0,
+            current_root: 0,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            selected_node: None,
+            hovered_node: None,
+            expanded_tree_nodes: HashSet::new(),
+            treemap_cache: TreemapCache::default(),
+            sunburst_cache: SunburstCache::default(),
+            zoom_transition: None,
+            hover_tracker: HoverTracker::default(),
+            live_morph: LiveTileMorph::default(),
+            remote_dialog: RemoteDialogState::default(),
+            pending_delete_node: None,
+            toast: None,
+        };
+
+        // Support launching directly with a target path (e.g. after UAC elevation relaunch!)
+        if let Some(p) = initial_path {
+            let trimmed = p.trim();
+            if trimmed.starts_with(r"\\") {
+                let rest = trimmed.trim_start_matches('\\');
+                let mut parts = rest.splitn(3, '\\');
+                if let (Some(host), Some(share)) = (parts.next(), parts.next()) {
+                    let subpath = parts.next().unwrap_or("").to_owned();
+                    app.start_scan(ScanTarget::RemoteDomain {
+                        host: host.to_owned(),
+                        share: share.to_owned(),
+                        subpath,
+                        credentials: Default::default(),
+                    });
+                }
+            } else if trimmed.len() <= 3 && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
+                let ch = trimmed.chars().next().unwrap();
+                app.start_scan(ScanTarget::LocalDrive(ch));
+            } else if !trimmed.is_empty() {
+                app.start_scan(ScanTarget::LocalFolder(trimmed.to_owned()));
+            }
+        }
+
+        app
+    }
+
+    fn notify(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            is_error,
+            expires_at: Instant::now() + Duration::from_secs(if is_error { 5 } else { 3 }),
+        });
+    }
+
+    fn start_scan(&mut self, target: ScanTarget) {
+        if let Some(prev) = self.active_scan.take() {
+            prev.cancel();
+        }
+        self.last_target = Some(target.clone());
+        self.active_scan = Some(ActiveScan::start(target, self.size_metric, self.is_admin));
+        self.tree = None;
+        self.is_live_preview = true;
+        self.current_root = 0;
+        self.back_stack.clear();
+        self.forward_stack.clear();
+        self.selected_node = None;
+        self.hovered_node = None;
+        self.expanded_tree_nodes.clear();
+        self.filter_category = None;
+        self.search_query.clear();
+        self.zoom_transition = None;
+        self.live_morph.reset();
+        self.treemap_cache.invalidate();
+        self.sunburst_cache.invalidate();
+    }
+
+    fn navigate_to(&mut self, target_id: u32, origin_rect: Option<Rect>, record_history: bool) {
+        if target_id == self.current_root {
+            return;
+        }
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        if (target_id as usize) >= tree.nodes.len() || !tree.nodes[target_id as usize].is_dir() {
+            return;
+        }
+
+        // Determine zoom direction
+        let is_going_up = is_ancestor(tree, target_id, self.current_root);
+        let dir = if is_going_up {
+            ZoomDirection::Out
+        } else {
+            ZoomDirection::In
+        };
+        if let Some(rect) = origin_rect.or_else(|| self.treemap_cache.find_rect(target_id)) {
+            self.zoom_transition = Some(ZoomTransition::start(rect, dir));
+        } else if is_going_up {
+            self.zoom_transition = Some(ZoomTransition::start(Rect::NOTHING, ZoomDirection::Out));
+        }
+
+        if record_history {
+            self.back_stack.push(self.current_root);
+            self.forward_stack.clear();
+        }
+        self.current_root = target_id;
+        self.selected_node = None;
+        self.hovered_node = None;
+        self.expanded_tree_nodes.clear();
+        self.live_morph.reset();
+        self.treemap_cache.invalidate();
+        self.sunburst_cache.invalidate();
+    }
+
+    fn go_up(&mut self) {
+        if self.current_root == 0 {
+            return;
+        }
+        let parent = self
+            .tree
+            .as_ref()
+            .map(|t| t.nodes[self.current_root as usize].parent)
+            .unwrap_or(NONE);
+        if parent != NONE {
+            self.navigate_to(parent, None, true);
+        }
+    }
+
+    fn go_back(&mut self) {
+        if let Some(prev) = self.back_stack.pop() {
+            self.forward_stack.push(self.current_root);
+            self.navigate_to(prev, None, false);
+        } else {
+            self.go_up();
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if let Some(next) = self.forward_stack.pop() {
+            self.back_stack.push(self.current_root);
+            self.navigate_to(next, None, false);
+        }
+    }
+
+    fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<CanvasAction>) {
+        for act in actions {
+            match act {
+                CanvasAction::DrillDown {
+                    node_id,
+                    origin_rect,
+                } => {
+                    self.navigate_to(node_id, origin_rect, true);
+                }
+                CanvasAction::GoUp => self.go_up(),
+                CanvasAction::Select(nid) => {
+                    self.selected_node = Some(nid);
+                }
+                CanvasAction::Hover(opt) => {
+                    self.hovered_node = opt;
+                }
+                CanvasAction::RevealInExplorer(nid) => {
+                    if let Some(ref tree) = self.tree {
+                        reveal_in_explorer(&tree.full_path(nid));
+                    }
+                }
+                CanvasAction::OpenTerminal(nid) => {
+                    if let Some(ref tree) = self.tree {
+                        let is_dir = tree.nodes[nid as usize].is_dir();
+                        open_in_terminal(&tree.full_path(nid), is_dir);
+                    }
+                }
+                CanvasAction::CopyPath(nid) => {
+                    if let Some(ref tree) = self.tree {
+                        let path = tree.full_path(nid);
+                        ctx.copy_text(path.clone());
+                        self.notify(format!("Скопировано: {path}"), false);
+                    }
+                }
+                CanvasAction::ShowProperties(nid) => {
+                    if let Some(ref tree) = self.tree {
+                        show_properties(&tree.full_path(nid));
+                    }
+                }
+                CanvasAction::RequestDelete(nid) => {
+                    self.pending_delete_node = Some(nid);
+                }
+            }
+        }
+    }
+
+    /// Execute safe Recycle Bin deletion and immediately update in-memory arena without full rescan.
+    fn confirm_delete_node(&mut self, nid: u32) {
+        let Some(ref mut tree) = self.tree else {
+            return;
+        };
+        if nid == 0 || (nid as usize) >= tree.nodes.len() {
+            return;
+        }
+        let path = tree.full_path(nid);
+        match move_to_recycle_bin(&path) {
+            Ok(()) => {
+                // Zero out the deleted node & propagate delta up ancestors for instant UI update!
+                let del_size = tree.nodes[nid as usize].size;
+                let del_alloc = tree.nodes[nid as usize].allocated;
+                let del_files = tree.nodes[nid as usize].file_count;
+                let del_dirs = tree.nodes[nid as usize].dir_count
+                    + if tree.nodes[nid as usize].is_dir() { 1 } else { 0 };
+
+                tree.nodes[nid as usize].size = 0;
+                tree.nodes[nid as usize].allocated = 0;
+                tree.nodes[nid as usize].file_count = 0;
+                tree.nodes[nid as usize].dir_count = 0;
+                tree.nodes[nid as usize].first_child = NONE;
+
+                let mut cur = tree.nodes[nid as usize].parent;
+                let mut guard = 0;
+                while cur != NONE && guard < 256 {
+                    let p = &mut tree.nodes[cur as usize];
+                    p.size = p.size.saturating_sub(del_size);
+                    p.allocated = p.allocated.saturating_sub(del_alloc);
+                    p.file_count = p.file_count.saturating_sub(del_files);
+                    p.dir_count = p.dir_count.saturating_sub(del_dirs);
+                    cur = p.parent;
+                    guard += 1;
+                }
+
+                tree.sort_children_by(self.size_metric);
+                self.tree_generation += 1;
+                self.treemap_cache.invalidate();
+                self.sunburst_cache.invalidate();
+                if self.selected_node == Some(nid) {
+                    self.selected_node = None;
+                }
+                self.notify(format!("Перемещено в корзину: {path}"), false);
+            }
+            Err(err) => {
+                self.notify(err, true);
+            }
+        }
+    }
+
+    fn show_topbar(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let mut scan_drive: Option<char> = None;
+        let mut do_pick_folder = false;
+        let mut do_rescan = false;
+        let mut toggle_metric = false;
+        let mut do_export_csv = false;
+        let mut do_elevate = false;
+
+        egui::TopBottomPanel::top("diskpulse_topbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .stroke(Stroke::new(1.0_f32, tokens.border)),
+            )
+            .show(ctx, |ui| {
+                let compact = ui.available_width() < 1100.0;
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        // Brand mark with custom crisp 4-tile vector logo
+                        let (logo_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::hover());
+                        let lp = ui.painter_at(logo_rect);
+                        let r = CornerRadius::same(2);
+                        let x0 = logo_rect.min.x;
+                        let y0 = logo_rect.min.y;
+                        lp.rect_filled(Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(9.5, 10.5)), r, Color32::from_rgb(82, 145, 255));
+                        lp.rect_filled(Rect::from_min_size(Pos2::new(x0 + 11.0, y0), Vec2::new(7.0, 7.0)), r, Color32::from_rgb(227, 154, 54));
+                        lp.rect_filled(Rect::from_min_size(Pos2::new(x0 + 11.0, y0 + 8.5), Vec2::new(7.0, 9.5)), r, Color32::from_rgb(52, 178, 127));
+                        lp.rect_filled(Rect::from_min_size(Pos2::new(x0, y0 + 12.0), Vec2::new(9.5, 6.0)), r, Color32::from_rgb(219, 86, 108));
+                        if !compact {
+                            ui.label(
+                                egui::RichText::new("DiskPulse")
+                                    .strong()
+                                    .size(15.5)
+                                    .color(tokens.text_primary),
+                            );
+                        }
+                        ui.separator();
+
+                        // Quick local drive buttons (pixel-centered 36x28 pills!)
+                        let drives_snapshot = self.drives.clone();
+                        for drv in &drives_snapshot {
+                            let is_current = matches!(self.last_target, Some(ScanTarget::LocalDrive(c)) if c.eq_ignore_ascii_case(&drv.letter));
+                            let label = format!("{}:", drv.letter);
+                            let tip = format!(
+                                "{} ({}) — занято {} из {}",
+                                drv.root,
+                                if drv.filesystem.is_empty() { drv.kind.label() } else { &drv.filesystem },
+                                format_bytes(drv.used_bytes()),
+                                format_bytes(drv.total_bytes),
+                            );
+                            if drive_pill_button(ui, &label, is_current, tokens)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                scan_drive = Some(drv.letter);
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(if compact { "📁" } else { "📁 Папка" })
+                                    .min_size(Vec2::new(0.0, BAR_BTN_H)),
+                            )
+                            .on_hover_text("Выбрать любую локальную папку для анализа")
+                            .clicked()
+                        {
+                            do_pick_folder = true;
+                        }
+
+                        let remote_btn = egui::Button::new(
+                            egui::RichText::new(if compact { "🌐 ПК" } else { "🌐 Удалённый ПК" })
+                                .strong()
+                                .color(if self.remote_dialog.open {
+                                    Color32::WHITE
+                                } else {
+                                    tokens.text_primary
+                                }),
+                        )
+                        .fill(if self.remote_dialog.open {
+                            tokens.accent
+                        } else {
+                            tokens.bg_elevated
+                        })
+                        .min_size(Vec2::new(0.0, BAR_BTN_H));
+                        if ui
+                            .add(remote_btn)
+                            .on_hover_text("Анализ диска C$ / D$ на удалённом компьютере внутри домена")
+                            .clicked()
+                        {
+                            self.remote_dialog.open = true;
+                        }
+
+                        ui.separator();
+
+                        // View mode switcher (uniform BAR_BTN_H height!)
+                        for (mode, full_lbl, short_lbl) in [
+                            (ViewMode::Treemap, "⊞ Плитки", "⊞"),
+                            (ViewMode::Sunburst, "◎ Кольца", "◎"),
+                            (ViewMode::TopFiles, "★ Топ", "★"),
+                        ] {
+                            let active = self.view_mode == mode;
+                            let b = egui::Button::new(
+                                egui::RichText::new(if compact { short_lbl } else { full_lbl })
+                                    .size(12.0)
+                                    .color(if active { Color32::WHITE } else { tokens.text_secondary }),
+                            )
+                            .fill(if active { tokens.accent } else { tokens.bg_elevated })
+                            .min_size(Vec2::new(if compact { 32.0 } else { 0.0 }, BAR_BTN_H));
+                            if ui.add(b).on_hover_text(full_lbl).clicked() {
+                                self.view_mode = mode;
+                            }
+                        }
+                    },
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        // Right closure in egui::Sides lays out right-to-left, so emit rightmost item first!
+                        // Dark/Light theme toggle (pixel-centered vector Sun/Moon icon!)
+                        let theme_vec = if self.theme_mode == ThemeMode::Dark {
+                            VectorIcon::Sun
+                        } else {
+                            VectorIcon::Moon
+                        };
+                        if vector_icon_button(ui, theme_vec, false, true, tokens)
+                            .on_hover_text("Переключить тему (Тёмная / Светлая)")
+                            .clicked()
+                        {
+                            self.theme_mode = match self.theme_mode {
+                                ThemeMode::Dark => ThemeMode::Light,
+                                ThemeMode::Light => ThemeMode::Dark,
+                            };
+                            self.theme_dirty = true;
+                        }
+
+                        // Export CSV
+                        if self.tree.is_some()
+                            && !self.is_live_preview
+                            && ui
+                                .add(egui::Button::new("⬇ CSV").min_size(Vec2::new(0.0, BAR_BTN_H)))
+                                .on_hover_text("Экспортировать текущую папку в CSV (Excel UTF-8)")
+                                .clicked()
+                        {
+                            do_export_csv = true;
+                        }
+
+                        // MFT Admin Turbo badge / button
+                        if self.is_admin {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(56, 201, 134, 28))
+                                .stroke(Stroke::new(1.0_f32, tokens.success))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("⚡ MFT")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(tokens.success),
+                                    );
+                                })
+                                .response
+                                .on_hover_text("Запущено от имени администратора: прямое чтение NTFS $MFT активно");
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if compact { "⚡ MFT" } else { "⚡ MFT (Админ)" })
+                                        .size(11.5)
+                                        .color(tokens.warning),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(245, 178, 66, 22))
+                                .stroke(Stroke::new(1.0_f32, tokens.warning))
+                                .min_size(Vec2::new(0.0, BAR_BTN_H)),
+                            )
+                            .on_hover_text(
+                                "Перезапустить с правами администратора для мгновенного чтения таблицы NTFS $MFT (как в WizTree)",
+                            )
+                            .clicked()
+                        {
+                            do_elevate = true;
+                        }
+
+                        // Logical vs Allocated metric toggle
+                        if ui
+                            .add(
+                                egui::Button::new(format!("📊 {}", self.size_metric.label()))
+                                    .min_size(Vec2::new(0.0, BAR_BTN_H)),
+                            )
+                            .on_hover_text("Переключить: Логический размер ↔ Реальное место на диске (сжатые/sparse/OneDrive)")
+                            .clicked()
+                        {
+                            toggle_metric = true;
+                        }
+
+                        // Rescan button (pixel-centered vector Refresh icon!)
+                        if self.last_target.is_some() && self.active_scan.is_none() {
+                            if vector_icon_button(ui, VectorIcon::Refresh, false, true, tokens)
+                                .on_hover_text("Пересканировать (F5)")
+                                .clicked()
+                            {
+                                do_rescan = true;
+                            }
+                        }
+                    },
+                );
+            });
+
+        if let Some(letter) = scan_drive {
+            self.start_scan(ScanTarget::LocalDrive(letter));
+        } else if do_pick_folder {
+            if let Some(folder) = pick_folder_dialog() {
+                self.start_scan(ScanTarget::LocalFolder(folder));
+            }
+        } else if do_rescan {
+            if let Some(t) = self.last_target.clone() {
+                self.start_scan(t);
+            }
+        } else if toggle_metric {
+            self.size_metric = match self.size_metric {
+                SizeMetric::Logical => SizeMetric::Allocated,
+                SizeMetric::Allocated => SizeMetric::Logical,
+            };
+            if let Some(ref mut tree) = self.tree {
+                tree.sort_children_by(self.size_metric);
+                self.tree_generation += 1;
+                self.treemap_cache.invalidate();
+                self.sunburst_cache.invalidate();
+            }
+        } else if do_export_csv {
+            if let Some(ref tree) = self.tree {
+                let csv = tree.export_csv(self.current_root, self.size_metric);
+                match save_csv_dialog("diskpulse_report.csv", &csv) {
+                    Ok(Some(path)) => self.notify(format!("Отчёт сохранён: {path}"), false),
+                    Ok(None) => {}
+                    Err(e) => self.notify(e, true),
+                }
+            }
+        } else if do_elevate {
+            let arg = self.last_target.as_ref().map(|t| t.display_label());
+            match relaunch_as_admin(arg.as_deref()) {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.notify(e, true),
+            }
+        }
+    }
+
+    /// Slim, docked, non-blocking live scanning status bar directly below the topbar.
+    /// Never covers the live growing Treemap canvas or overlaps the footer!
+    fn show_scan_banner(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let Some(ref scan) = self.active_scan else {
+            return;
+        };
+
+        let files = scan.progress.files.load(Ordering::Relaxed);
+        let dirs = scan.progress.dirs.load(Ordering::Relaxed);
+        let bytes = scan.progress.bytes.load(Ordering::Relaxed);
+        let frac = scan.progress.progress_fraction();
+        let elapsed = scan.progress.started_at.elapsed();
+        let speed = (files + dirs) as f64 / elapsed.as_secs_f64().max(0.05);
+        let cur_path = scan.progress.current_path();
+        let target_label = scan.target.display_label();
+        let is_remote = scan.target.is_remote();
+        let mut cancel_clicked = false;
+
+        egui::TopBottomPanel::top("diskpulse_scan_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.bg_card)
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .stroke(Stroke::new(1.0_f32, tokens.accent)),
+            )
+            .show(ctx, |ui| {
+                let total_w = ui.available_width();
+                let right_reserved = 155.0_f32;
+                ui.horizontal(|ui| {
+                    // Left live stats cleanly clipped so they NEVER touch the Stop button!
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((total_w - right_reserved).max(200.0), 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_clip_rect(ui.max_rect());
+                            ui.label(
+                                egui::RichText::new(if is_remote {
+                                    format!("🌐 Live: {target_label}")
+                                } else {
+                                    format!("⚡ Live: {target_label}")
+                                })
+                                .strong()
+                                .size(12.0)
+                                .color(tokens.accent),
+                            );
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} файлов • {} • {}",
+                                    format_count(files),
+                                    format_bytes(bytes),
+                                    format_speed(speed),
+                                ))
+                                .monospace()
+                                .size(11.5)
+                                .color(tokens.text_primary),
+                            );
+                            if !cur_path.is_empty() && ui.available_width() > 140.0 {
+                                ui.separator();
+                                let max_px = (ui.available_width() - 12.0).max(60.0);
+                                ui.label(
+                                    egui::RichText::new(treemap_view::elide_text(&cur_path, max_px, 10.5))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(tokens.text_muted),
+                                );
+                            }
+                        },
+                    );
+
+                    // Right timer + Stop button strictly anchored to far right
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("■ Стоп")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(tokens.danger),
+                            )
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format_duration(elapsed))
+                                .monospace()
+                                .size(11.5)
+                                .color(tokens.text_secondary),
+                        );
+                    });
+                });
+
+                ui.add_space(4.0);
+                // Crisp full-width animated progress rail
+                let (p_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 4.0),
+                    egui::Sense::hover(),
+                );
+                let pp = ui.painter_at(p_rect);
+                pp.rect_filled(p_rect, CornerRadius::same(2), tokens.bg_app);
+
+                let t = ui.ctx().input(|i| i.time as f32);
+                if frac > 0.01 {
+                    let fill_w = (p_rect.width() * frac).max(12.0);
+                    let fill_rect = Rect::from_min_max(
+                        p_rect.min,
+                        Pos2::new(p_rect.min.x + fill_w, p_rect.max.y),
+                    );
+                    pp.rect_filled(fill_rect, CornerRadius::same(2), tokens.accent);
+                    let shimmer_x = p_rect.min.x + ((t * 1.25).fract() * fill_w);
+                    let shimmer_rect = Rect::from_min_max(
+                        Pos2::new((shimmer_x - 36.0).max(fill_rect.min.x), p_rect.min.y),
+                        Pos2::new((shimmer_x + 36.0).min(fill_rect.max.x), p_rect.max.y),
+                    );
+                    pp.rect_filled(
+                        shimmer_rect,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 95),
+                    );
+                } else {
+                    let wave_w = p_rect.width() * 0.25;
+                    let pos = ((t * 1.1).sin() * 0.5 + 0.5) * (p_rect.width() - wave_w);
+                    pp.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(p_rect.min.x + pos, p_rect.min.y),
+                            Vec2::new(wave_w, p_rect.height()),
+                        ),
+                        CornerRadius::same(2),
+                        tokens.accent,
+                    );
+                }
+            });
+
+        if cancel_clicked {
+            if let Some(ref s) = self.active_scan {
+                s.cancel();
+            }
+        }
+    }
+
+    fn show_nav_bar(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        let chain = tree.breadcrumb_chain(self.current_root);
+        let cur_node = tree.nodes[self.current_root as usize];
+        let cur_sz = cur_node.metric_size(self.size_metric);
+
+        let mut nav_target: Option<u32> = None;
+        let mut do_back = false;
+        let mut do_fwd = false;
+        let mut do_up = false;
+
+        egui::TopBottomPanel::top("diskpulse_navbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.bg_app)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .stroke(Stroke::new(1.0_f32, tokens.border)),
+            )
+            .show(ctx, |ui| {
+                let total_w = ui.available_width();
+                let right_w: f32 = if self.view_mode == ViewMode::Treemap {
+                    315.0
+                } else {
+                    175.0
+                };
+                let left_w = (total_w - right_w - 10.0).max(200.0);
+
+                ui.horizontal(|ui| {
+                    // Left zone: pixel-centered vector navigation buttons + strictly-clipped scrollable breadcrumbs
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, BAR_BTN_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            if vector_icon_button(ui, VectorIcon::Sidebar, self.show_sidebar, true, tokens)
+                                .on_hover_text("Показать / скрыть дерево папок")
+                                .clicked()
+                            {
+                                self.show_sidebar = !self.show_sidebar;
+                            }
+
+                            if vector_icon_button(ui, VectorIcon::Back, false, !self.back_stack.is_empty(), tokens)
+                                .on_hover_text("Назад (Alt+←)")
+                                .clicked()
+                            {
+                                do_back = true;
+                            }
+                            if vector_icon_button(ui, VectorIcon::Forward, false, !self.forward_stack.is_empty(), tokens)
+                                .on_hover_text("Вперёд (Alt+→)")
+                                .clicked()
+                            {
+                                do_fwd = true;
+                            }
+                            if vector_icon_button(ui, VectorIcon::Up, false, self.current_root != 0, tokens)
+                                .on_hover_text("Уровень выше (Backspace)")
+                                .clicked()
+                            {
+                                do_up = true;
+                            }
+
+                            ui.separator();
+
+                            let crumb_w = ui.available_width().max(60.0);
+                            egui::ScrollArea::horizontal()
+                                .id_salt("breadcrumb_scroll")
+                                .max_width(crumb_w)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        for (idx, &nid) in chain.iter().enumerate() {
+                                            if idx > 0 {
+                                                ui.label(
+                                                    egui::RichText::new("›")
+                                                        .size(13.0)
+                                                        .color(tokens.text_muted),
+                                                );
+                                            }
+                                            let is_last = idx + 1 == chain.len();
+                                            let label = tree.node_name(nid);
+                                            let text = egui::RichText::new(label)
+                                                .size(12.0)
+                                                .color(if is_last {
+                                                    tokens.text_primary
+                                                } else {
+                                                    tokens.text_secondary
+                                                });
+                                            let resp = ui.selectable_label(
+                                                is_last,
+                                                if is_last { text.strong() } else { text },
+                                            );
+                                            if resp.clicked() && !is_last {
+                                                nav_target = Some(nid);
+                                            }
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(format!("({})", format_bytes(cur_sz)))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(tokens.accent),
+                                        );
+                                    });
+                                });
+                        },
+                    );
+
+                    // Right zone: Depth (1x 2x 3x) + Filter box strictly laid out right-to-left without overlapping!
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if !self.search_query.is_empty() && ui.small_button("✕").clicked() {
+                            self.search_query.clear();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .desired_width(145.0)
+                                .hint_text("🔍 Фильтр / *.iso..."),
+                        );
+
+                        if self.view_mode == ViewMode::Treemap {
+                            ui.separator();
+                            for d in [3u8, 2, 1] {
+                                let active = self.treemap_depth == d;
+                                if depth_pill_button(ui, &format!("{d}x"), active, tokens)
+                                    .on_hover_text(format!("Глубина вложенности плиток: {d}"))
+                                    .clicked()
+                                {
+                                    self.treemap_depth = d;
+                                    self.treemap_cache.invalidate();
+                                }
+                            }
+                            ui.label(
+                                egui::RichText::new("Глубина:")
+                                    .size(11.0)
+                                    .color(tokens.text_muted),
+                            );
+                        }
+                    });
+                });
+            });
+
+        if do_back {
+            self.go_back();
+        } else if do_fwd {
+            self.go_forward();
+        } else if do_up {
+            self.go_up();
+        } else if let Some(target) = nav_target {
+            self.navigate_to(target, None, true);
+        }
+    }
+
+    fn show_welcome_launchpad(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
+        let mut launch_target: Option<ScanTarget> = None;
+        let mut open_remote = false;
+        let mut pick_folder = false;
+        let mut refresh_drives = false;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let max_w = 880.0f32.min(ui.available_width() - 32.0);
+            let pad_x = ((ui.available_width() - max_w) * 0.5).max(12.0);
+
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad_x);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(max_w, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        // Hero title
+                        ui.label(
+                            egui::RichText::new("Анализатор дискового пространства нового поколения")
+                                .strong()
+                                .size(22.0)
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Мгновенное чтение NTFS $MFT, параллельное сканирование папок и анализ удалённых ПК внутри Windows-домена.",
+                            )
+                            .size(13.0)
+                            .color(tokens.text_secondary),
+                        );
+                        ui.add_space(20.0);
+
+                        // Local Drives section header
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Локальные накопители")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(tokens.text_primary),
+                            );
+                            if ui.small_button("↻ Обновить диски").clicked() {
+                                refresh_drives = true;
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        // Drive cards grid
+                        let drives_clone = self.drives.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+                            for drv in &drives_clone {
+                                let card_w = ((max_w - 24.0) / 2.0).clamp(260.0, 420.0);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, 108.0),
+                                    egui::Sense::click(),
+                                );
+                                let p = ui.painter_at(rect);
+                                let bg = if resp.hovered() {
+                                    tokens.bg_hover
+                                } else {
+                                    tokens.bg_card
+                                };
+                                let border = if resp.hovered() {
+                                    tokens.accent
+                                } else {
+                                    tokens.border
+                                };
+                                p.rect_filled(rect, CornerRadius::same(10), bg);
+                                p.rect_stroke(
+                                    rect,
+                                    CornerRadius::same(10),
+                                    Stroke::new(if resp.hovered() { 1.5_f32 } else { 1.0_f32 }, border),
+                                    StrokeKind::Inside,
+                                );
+
+                                // Drive letter badge
+                                let badge_rect = Rect::from_min_size(
+                                    Pos2::new(rect.min.x + 14.0, rect.min.y + 14.0),
+                                    Vec2::new(42.0, 42.0),
+                                );
+                                p.rect_filled(badge_rect, CornerRadius::same(8), tokens.accent_soft);
+                                p.text(
+                                    badge_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("{}:", drv.letter),
+                                    FontId::monospace(18.0),
+                                    tokens.accent,
+                                );
+
+                                let title = if drv.label.is_empty() {
+                                    format!("Локальный диск ({}:)", drv.letter)
+                                } else {
+                                    format!("{} ({}:)", drv.label, drv.letter)
+                                };
+                                p.text(
+                                    Pos2::new(rect.min.x + 68.0, rect.min.y + 24.0),
+                                    Align2::LEFT_CENTER,
+                                    title,
+                                    FontId::proportional(14.5),
+                                    tokens.text_primary,
+                                );
+
+                                let fs_badge = if drv.is_ntfs() && self.is_admin {
+                                    format!("{} • ⚡ MFT Turbo", drv.filesystem)
+                                } else if !drv.filesystem.is_empty() {
+                                    format!("{} • {}", drv.filesystem, drv.kind.label())
+                                } else {
+                                    drv.kind.label().to_owned()
+                                };
+                                p.text(
+                                    Pos2::new(rect.min.x + 68.0, rect.min.y + 44.0),
+                                    Align2::LEFT_CENTER,
+                                    fs_badge,
+                                    FontId::proportional(11.5),
+                                    if drv.is_ntfs() && self.is_admin {
+                                        tokens.success
+                                    } else {
+                                        tokens.text_muted
+                                    },
+                                );
+
+                                // Capacity bar
+                                let bar_rect = Rect::from_min_max(
+                                    Pos2::new(rect.min.x + 14.0, rect.min.y + 68.0),
+                                    Pos2::new(rect.max.x - 14.0, rect.min.y + 76.0),
+                                );
+                                p.rect_filled(bar_rect, CornerRadius::same(4), tokens.bg_app);
+                                let ratio = drv.used_ratio().clamp(0.0, 1.0);
+                                let bar_col = if ratio > 0.90 {
+                                    tokens.danger
+                                } else if ratio > 0.78 {
+                                    tokens.warning
+                                } else {
+                                    tokens.accent
+                                };
+                                if ratio > 0.0 {
+                                    p.rect_filled(
+                                        Rect::from_min_max(
+                                            bar_rect.min,
+                                            Pos2::new(
+                                                bar_rect.min.x + bar_rect.width() * ratio,
+                                                bar_rect.max.y,
+                                            ),
+                                        ),
+                                        CornerRadius::same(4),
+                                        bar_col,
+                                    );
+                                }
+
+                                p.text(
+                                    Pos2::new(rect.min.x + 14.0, rect.max.y - 16.0),
+                                    Align2::LEFT_CENTER,
+                                    format!(
+                                        "Занято {} из {} ({:.0}%)",
+                                        format_bytes(drv.used_bytes()),
+                                        format_bytes(drv.total_bytes),
+                                        ratio * 100.0
+                                    ),
+                                    FontId::proportional(11.5),
+                                    tokens.text_secondary,
+                                );
+                                p.text(
+                                    Pos2::new(rect.max.x - 14.0, rect.max.y - 16.0),
+                                    Align2::RIGHT_CENTER,
+                                    format!("Свободно {}", format_bytes(drv.free_bytes)),
+                                    FontId::proportional(11.5),
+                                    tokens.text_muted,
+                                );
+
+                                if resp.clicked() {
+                                    launch_target = Some(ScanTarget::LocalDrive(drv.letter));
+                                }
+                            }
+                        });
+
+                        ui.add_space(22.0);
+                        ui.label(
+                            egui::RichText::new("Сеть домена и произвольные папки")
+                                .strong()
+                                .size(14.0)
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(8.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
+                            let card_w = ((max_w - 24.0) / 2.0).clamp(260.0, 420.0);
+
+                            // Remote Domain PC card
+                            let (r_rect, r_resp) = ui.allocate_exact_size(
+                                Vec2::new(card_w, 92.0),
+                                egui::Sense::click(),
+                            );
+                            let p = ui.painter_at(r_rect);
+                            p.rect_filled(
+                                r_rect,
+                                CornerRadius::same(10),
+                                if r_resp.hovered() { tokens.bg_hover } else { tokens.bg_card },
+                            );
+                            p.rect_stroke(
+                                r_rect,
+                                CornerRadius::same(10),
+                                Stroke::new(
+                                    if r_resp.hovered() { 1.5_f32 } else { 1.0_f32 },
+                                    if r_resp.hovered() { tokens.accent } else { tokens.border },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            p.text(
+                                Pos2::new(r_rect.min.x + 16.0, r_rect.min.y + 26.0),
+                                Align2::LEFT_CENTER,
+                                "🌐 Удалённый компьютер в домене",
+                                FontId::proportional(14.5),
+                                tokens.text_primary,
+                            );
+                            p.text(
+                                Pos2::new(r_rect.min.x + 16.0, r_rect.min.y + 49.0),
+                                Align2::LEFT_CENTER,
+                                r"Анализ \\COMPUTER\C$, поиск шар и обзор ПК домена",
+                                FontId::proportional(11.5),
+                                tokens.text_secondary,
+                            );
+                            p.text(
+                                Pos2::new(r_rect.min.x + 16.0, r_rect.min.y + 70.0),
+                                Align2::LEFT_CENTER,
+                                "Поддержка Kerberos SSO и ручного ввода учётных данных →",
+                                FontId::proportional(11.0),
+                                tokens.accent,
+                            );
+                            if r_resp.clicked() {
+                                open_remote = true;
+                            }
+
+                            // Pick Folder card
+                            let (f_rect, f_resp) = ui.allocate_exact_size(
+                                Vec2::new(card_w, 92.0),
+                                egui::Sense::click(),
+                            );
+                            let pf = ui.painter_at(f_rect);
+                            pf.rect_filled(
+                                f_rect,
+                                CornerRadius::same(10),
+                                if f_resp.hovered() { tokens.bg_hover } else { tokens.bg_card },
+                            );
+                            pf.rect_stroke(
+                                f_rect,
+                                CornerRadius::same(10),
+                                Stroke::new(
+                                    if f_resp.hovered() { 1.5_f32 } else { 1.0_f32 },
+                                    if f_resp.hovered() { tokens.accent } else { tokens.border },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            pf.text(
+                                Pos2::new(f_rect.min.x + 16.0, f_rect.min.y + 26.0),
+                                Align2::LEFT_CENTER,
+                                "📁 Выбрать конкретную папку",
+                                FontId::proportional(14.5),
+                                tokens.text_primary,
+                            );
+                            pf.text(
+                                Pos2::new(f_rect.min.x + 16.0, f_rect.min.y + 49.0),
+                                Align2::LEFT_CENTER,
+                                "Быстрый многопоточный разбор выбранного каталога",
+                                FontId::proportional(11.5),
+                                tokens.text_secondary,
+                            );
+                            pf.text(
+                                Pos2::new(f_rect.min.x + 16.0, f_rect.min.y + 70.0),
+                                Align2::LEFT_CENTER,
+                                "Открыть диалог выбора папки →",
+                                FontId::proportional(11.0),
+                                tokens.accent,
+                            );
+                            if f_resp.clicked() {
+                                pick_folder = true;
+                            }
+                        });
+                    },
+                );
+            });
+        });
+
+        if refresh_drives {
+            self.drives = enumerate_local_drives();
+        }
+        if open_remote {
+            self.remote_dialog.open = true;
+        }
+        if pick_folder {
+            if let Some(folder) = pick_folder_dialog() {
+                self.start_scan(ScanTarget::LocalFolder(folder));
+            }
+        }
+        if let Some(target) = launch_target {
+            self.start_scan(target);
+        }
+    }
+
+    fn show_footer(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        egui::TopBottomPanel::bottom("diskpulse_footer")
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .stroke(Stroke::new(1.0_f32, tokens.border)),
+            )
+            .show(ctx, |ui| {
+                // Interactive single-row category breakdown strip when a tree is loaded
+                if let Some(ref tree) = self.tree {
+                    show_category_strip(
+                        ui,
+                        tree,
+                        self.size_metric,
+                        &mut self.filter_category,
+                        tokens,
+                    );
+                    ui.add_space(4.0);
+                }
+
+                // Non-overlapping telemetry footer with strictly clipped left scroll + fixed right RAM badge
+                let total_w = ui.available_width();
+                let left_w = (total_w - 96.0).max(160.0);
+                ui.horizontal(|ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("footer_telemetry_scroll")
+                        .max_width(left_w)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(ref tree) = self.tree {
+                                    let root = &tree.nodes[0];
+                                    let total_sz = root.metric_size(self.size_metric);
+                                    ui.label(
+                                        egui::RichText::new(format!("⚡ {}", tree.engine_name))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(tokens.accent),
+                                    );
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.2} с",
+                                            tree.scan_duration_secs
+                                        ))
+                                        .size(11.0)
+                                        .color(tokens.text_secondary),
+                                    );
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} файлов • {} папок",
+                                            format_count(root.file_count as u64),
+                                            format_count(root.dir_count as u64),
+                                        ))
+                                        .size(11.0)
+                                        .color(tokens.text_secondary),
+                                    );
+                                    ui.separator();
+                                    if let (Some(vol_total), Some(vol_free)) =
+                                        (tree.volume_total_bytes, tree.volume_free_bytes)
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Найдено {} • Свободно {} из {}",
+                                                format_bytes(total_sz),
+                                                format_bytes(vol_free),
+                                                format_bytes(vol_total),
+                                            ))
+                                            .size(11.0)
+                                            .color(tokens.text_secondary),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(format!("Всего: {}", format_bytes(total_sz)))
+                                                .size(11.0)
+                                                .color(tokens.text_secondary),
+                                        );
+                                    }
+
+                                    if tree.access_denied_count > 0 {
+                                        ui.separator();
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "⚠ Нет доступа: {}",
+                                                tree.access_denied_count
+                                            ))
+                                            .size(11.0)
+                                            .color(tokens.warning),
+                                        )
+                                        .on_hover_text(
+                                            "Часть системных папок защищена правами доступа. Нажмите '⚡ MFT (Админ)' для полного анализа.",
+                                        );
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("Выберите диск, папку или удалённый ПК в домене для начала анализа")
+                                            .size(11.0)
+                                            .color(tokens.text_muted),
+                                    );
+                                }
+                            });
+                        });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tree_ram = self
+                            .tree
+                            .as_ref()
+                            .map(|t| t.memory_usage_bytes() as u64)
+                            .unwrap_or(0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "RAM: {}",
+                                format_bytes_short(self.process_ram_bytes)
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(tokens.text_muted),
+                        )
+                        .on_hover_text(format!(
+                            "Рабочий набор процесса: {}\nПамять дерева файлов (Arena): {}",
+                            format_bytes(self.process_ram_bytes),
+                            format_bytes(tree_ram),
+                        ));
+                    });
+                });
+            });
+    }
+
+    fn show_delete_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let Some(nid) = self.pending_delete_node else {
+            return;
+        };
+        let Some(ref tree) = self.tree else {
+            self.pending_delete_node = None;
+            return;
+        };
+        let path = tree.full_path(nid);
+        let node = tree.nodes[nid as usize];
+        let mut confirm = false;
+        let mut close = false;
+
+        egui::Window::new("Подтверждение удаления в корзину")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(430.0, 150.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Переместить выбранный объект в Корзину Windows?")
+                        .strong()
+                        .size(13.5),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(&path)
+                        .monospace()
+                        .size(11.5)
+                        .color(tokens.accent),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Освободит: {} ({})",
+                        format_bytes(node.size),
+                        if node.is_dir() {
+                            format!("{} файлов", format_count(node.file_count as u64))
+                        } else {
+                            "файл".to_owned()
+                        }
+                    ))
+                    .size(12.0)
+                    .color(tokens.text_secondary),
+                );
+                ui.add_space(14.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("🗑 В корзину")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(tokens.danger),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                        close = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        if close {
+            self.pending_delete_node = None;
+        }
+        if confirm {
+            self.confirm_delete_node(nid);
+        }
+    }
+
+    fn paint_toast(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let Some(ref toast) = self.toast else {
+            return;
+        };
+        if Instant::now() >= toast.expires_at {
+            self.toast = None;
+            return;
+        }
+        let rem = toast.expires_at.saturating_duration_since(Instant::now()).as_secs_f32();
+        let alpha = (rem.min(0.4) / 0.4).clamp(0.0, 1.0);
+        let screen = ctx.screen_rect();
+        let w = 380.0f32.min(screen.width() - 32.0);
+        // Anchored cleanly at top-right below toolbar so it NEVER overlaps bottom footer!
+        let top_y = if self.active_scan.is_some() { 96.0 } else { 52.0 };
+        let rect = Rect::from_min_size(
+            Pos2::new(screen.max.x - w - 16.0, screen.min.y + top_y),
+            Vec2::new(w, 36.0),
+        );
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("diskpulse_toast"),
+        ));
+        let accent = if toast.is_error {
+            tokens.danger
+        } else {
+            tokens.success
+        };
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(
+                tokens.bg_card.r(),
+                tokens.bg_card.g(),
+                tokens.bg_card.b(),
+                (245.0 * alpha) as u8,
+            ),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(
+                1.2_f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), (240.0 * alpha) as u8),
+            ),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            Pos2::new(rect.min.x + 12.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            treemap_view::elide_text(&toast.message, w - 24.0, 12.0),
+            FontId::proportional(12.0),
+            Color32::from_rgba_unmultiplied(
+                tokens.text_primary.r(),
+                tokens.text_primary.g(),
+                tokens.text_primary.b(),
+                (255.0 * alpha) as u8,
+            ),
+        );
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+}
+
+impl eframe::App for DiskPulseApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let tokens = ThemeTokens::from_mode(self.theme_mode);
+        if self.theme_dirty {
+            fonts::apply_theme(ctx, &tokens);
+            self.theme_dirty = false;
+        }
+
+        // Refresh process RAM telemetry periodically (low overhead: once every 1.5s)
+        if self.last_mem_poll.elapsed() >= Duration::from_millis(1500) {
+            self.process_ram_bytes = current_process_memory_bytes();
+            self.last_mem_poll = Instant::now();
+        }
+
+        // Poll background scan status AND stream live growing treemap snapshots!
+        if let Some(ref scan) = self.active_scan {
+            if let Some(status) = scan.poll() {
+                self.active_scan = None;
+                self.is_live_preview = false;
+                self.live_morph.reset();
+                match status {
+                    ScanStatus::Finished(new_tree) => {
+                        // Preserve user's drilled-down location seamlessly from live preview into final tree!
+                        let prev_chain = self
+                            .tree
+                            .as_ref()
+                            .map(|t| t.name_chain(self.current_root))
+                            .unwrap_or_default();
+                        let prev_back_chains: Vec<Vec<String>> = self
+                            .tree
+                            .as_ref()
+                            .map(|t| {
+                                self.back_stack
+                                    .iter()
+                                    .map(|&id| t.name_chain(id))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let dur = new_tree.scan_duration_secs;
+                        let files = new_tree.nodes[0].file_count;
+                        let engine = new_tree.engine_name.clone();
+                        let restored_root = new_tree.find_node_by_chain(&prev_chain);
+                        let restored_back: Vec<u32> = prev_back_chains
+                            .iter()
+                            .map(|ch| new_tree.find_node_by_chain(ch))
+                            .filter(|&id| id != restored_root)
+                            .collect();
+
+                        self.tree = Some(new_tree);
+                        self.tree_generation += 1;
+                        self.current_root = restored_root;
+                        self.back_stack = restored_back;
+                        self.forward_stack.clear();
+                        self.selected_node = None;
+                        self.hovered_node = None;
+                        self.expanded_tree_nodes.clear();
+                        self.treemap_cache.invalidate();
+                        self.sunburst_cache.invalidate();
+                        self.notify(
+                            format!(
+                                "Готово за {dur:.2} с ({} файлов • {engine})",
+                                format_count(files as u64)
+                            ),
+                            false,
+                        );
+                    }
+                    ScanStatus::Failed(err) => {
+                        self.tree = None;
+                        self.notify(err, true);
+                    }
+                    ScanStatus::Cancelled => {
+                        self.notify("Сканирование остановлено (показаны собранные данные)", false);
+                    }
+                }
+            } else {
+                // Stream live growing preview snapshot while preserving user's current folder & navigation!
+                if let Some((live_tree, _gen)) = scan.progress.poll_live_snapshot(self.size_metric) {
+                    if (self.current_root as usize) >= live_tree.nodes.len()
+                        || !live_tree.nodes[self.current_root as usize].is_dir()
+                    {
+                        self.current_root = 0;
+                        self.back_stack.clear();
+                        self.forward_stack.clear();
+                    }
+                    self.tree = Some(live_tree);
+                    self.is_live_preview = true;
+                    self.tree_generation += 1;
+                    self.treemap_cache.invalidate();
+                    self.sunburst_cache.invalidate();
+                }
+                ctx.request_repaint_after(Duration::from_millis(33));
+            }
+        }
+
+        // Keyboard & mouse navigation shortcuts (only when no text box owns keyboard focus)
+        if !ctx.wants_keyboard_input() {
+            let (back, fwd, up, rescan, esc) = ctx.input(|i| {
+                let alt = i.modifiers.alt;
+                (
+                    (alt && i.key_pressed(egui::Key::ArrowLeft))
+                        || i.pointer.button_clicked(egui::PointerButton::Extra1),
+                    (alt && i.key_pressed(egui::Key::ArrowRight))
+                        || i.pointer.button_clicked(egui::PointerButton::Extra2),
+                    i.key_pressed(egui::Key::Backspace),
+                    i.key_pressed(egui::Key::F5),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if back {
+                self.go_back();
+            } else if fwd {
+                self.go_forward();
+            } else if up {
+                self.go_up();
+            } else if rescan && self.active_scan.is_none() {
+                if let Some(t) = self.last_target.clone() {
+                    self.start_scan(t);
+                }
+            } else if esc {
+                self.filter_category = None;
+                self.search_query.clear();
+                self.remote_dialog.open = false;
+                self.pending_delete_node = None;
+            }
+        }
+
+        // Docked non-overlapping panels: Topbar -> Optional Live Scan Bar -> Breadcrumbs -> Bottom Footer
+        self.show_topbar(ctx, &tokens);
+        self.show_scan_banner(ctx, &tokens);
+        self.show_nav_bar(ctx, &tokens);
+        self.show_footer(ctx, &tokens);
+
+        // Left synchronized Tree Panel (collapsible)
+        let mut collected_actions = Vec::new();
+        if self.show_sidebar && self.tree.is_some() {
+            let tree_ref = self.tree.as_ref().unwrap();
+            egui::SidePanel::left("diskpulse_tree_sidebar")
+                .resizable(true)
+                .default_width(290.0)
+                .min_width(200.0)
+                .max_width(480.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(tokens.bg_panel)
+                        .inner_margin(egui::Margin::symmetric(8, 8))
+                        .stroke(Stroke::new(1.0_f32, tokens.border)),
+                )
+                .show(ctx, |ui| {
+                    let acts = show_tree_panel(
+                        ui,
+                        tree_ref,
+                        self.current_root,
+                        self.size_metric,
+                        &mut self.expanded_tree_nodes,
+                        self.selected_node,
+                        self.hovered_node,
+                        &self.search_query,
+                        self.is_live_preview,
+                        &tokens,
+                    );
+                    collected_actions.extend(acts);
+                });
+        }
+
+        // Main Visualization Canvas
+        let mut needs_motion_repaint = false;
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.bg_app)
+                    .inner_margin(egui::Margin::same(8)),
+            )
+            .show(ctx, |ui| {
+                if self.tree.is_none() {
+                    if let Some(ref scan) = self.active_scan {
+                        // Clean centered first-100ms initializer (never overlaps Welcome cards!)
+                        let phase = scan.progress.phase();
+                        let rect = ui.available_rect_before_wrap();
+                        let p = ui.painter_at(rect);
+                        p.text(
+                            Pos2::new(rect.center().x, rect.center().y - 10.0),
+                            Align2::CENTER_CENTER,
+                            &phase,
+                            FontId::proportional(15.0),
+                            tokens.text_primary,
+                        );
+                        p.text(
+                            Pos2::new(rect.center().x, rect.center().y + 14.0),
+                            Align2::CENTER_CENTER,
+                            "Плитки появятся на полотне в реальном времени по мере обхода...",
+                            FontId::proportional(12.0),
+                            tokens.text_muted,
+                        );
+                    } else {
+                        self.show_welcome_launchpad(ui, &tokens);
+                    }
+                } else {
+                    let tree_ref = self.tree.as_ref().unwrap();
+                    match self.view_mode {
+                        ViewMode::Treemap => {
+                            let params = TreemapViewParams {
+                                tree: tree_ref,
+                                current_root: self.current_root,
+                                metric: self.size_metric,
+                                max_depth: self.treemap_depth,
+                                generation: self.tree_generation,
+                                tokens: &tokens,
+                                selected_node: self.selected_node,
+                                external_hover: self.hovered_node,
+                                filter_category: self.filter_category,
+                                search_query: &self.search_query,
+                                is_live_scanning: self.is_live_preview,
+                            };
+                            let (acts, animating) = show_treemap_canvas(
+                                ui,
+                                &mut self.treemap_cache,
+                                &mut self.zoom_transition,
+                                &mut self.hover_tracker,
+                                &mut self.live_morph,
+                                &params,
+                            );
+                            collected_actions.extend(acts);
+                            needs_motion_repaint |= animating;
+                        }
+                        ViewMode::Sunburst => {
+                            let params = SunburstViewParams {
+                                tree: tree_ref,
+                                current_root: self.current_root,
+                                metric: self.size_metric,
+                                generation: self.tree_generation,
+                                tokens: &tokens,
+                                selected_node: self.selected_node,
+                                external_hover: self.hovered_node,
+                                filter_category: self.filter_category,
+                                search_query: &self.search_query,
+                                is_live_scanning: self.is_live_preview,
+                            };
+                            let acts = show_sunburst_canvas(ui, &mut self.sunburst_cache, &params);
+                            collected_actions.extend(acts);
+                        }
+                        ViewMode::TopFiles => {
+                            let acts = show_top_files_view(
+                                ui,
+                                tree_ref,
+                                self.size_metric,
+                                &self.search_query,
+                                &tokens,
+                            );
+                            collected_actions.extend(acts);
+                        }
+                    }
+                }
+            });
+
+        self.handle_actions(ctx, collected_actions);
+
+        // Remote Domain PC Modal
+        if let Some(remote_target) = self.remote_dialog.show(ctx, &tokens) {
+            self.start_scan(remote_target);
+        }
+
+        // Safe delete confirmation modal & transient toast
+        self.show_delete_modal(ctx, &tokens);
+        self.paint_toast(ctx, &tokens);
+
+        if needs_motion_repaint {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn is_ancestor(tree: &DiskTree, candidate_ancestor: u32, node_id: u32) -> bool {
+    let mut cur = node_id;
+    let mut guard = 0;
+    while cur != NONE && guard < 256 {
+        if cur == candidate_ancestor {
+            return true;
+        }
+        cur = tree.nodes[cur as usize].parent;
+        guard += 1;
+    }
+    false
+}

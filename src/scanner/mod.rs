@@ -1,0 +1,242 @@
+pub mod live;
+pub mod mft;
+pub mod remote;
+pub mod shell;
+pub mod win32_walk;
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+use crate::model::{DiskTree, SizeMetric};
+use live::LivePreview;
+use remote::{build_unc_path, ensure_remote_connection, sanitize_host, RemoteCredentials};
+
+/// Target to analyze.
+#[derive(Clone, Debug)]
+pub enum ScanTarget {
+    /// Local drive root (e.g. `'C'`), eligible for NTFS `$MFT` direct scan when elevated.
+    LocalDrive(char),
+    /// Any local folder path (e.g. `C:\Users\Alex`).
+    LocalFolder(String),
+    /// Remote Windows computer inside a domain / LAN via SMB share (e.g. `\\PC-01\C$`).
+    RemoteDomain {
+        host: String,
+        share: String,
+        subpath: String,
+        credentials: RemoteCredentials,
+    },
+}
+
+impl ScanTarget {
+    pub fn display_label(&self) -> String {
+        match self {
+            ScanTarget::LocalDrive(c) => format!("{}:\\", c.to_ascii_uppercase()),
+            ScanTarget::LocalFolder(p) => p.clone(),
+            ScanTarget::RemoteDomain {
+                host,
+                share,
+                subpath,
+                ..
+            } => build_unc_path(host, share, subpath),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, ScanTarget::RemoteDomain { .. })
+    }
+}
+
+/// Lock-free live progress telemetry shared between background scanner and 60fps UI.
+pub struct ScanProgress {
+    pub files: AtomicU64,
+    pub dirs: AtomicU64,
+    pub bytes: AtomicU64,
+    /// Progress in basis points (`0..=10000`, i.e. `0.00%..=100.00%`).
+    pub progress_bp: AtomicU32,
+    pub started_at: Instant,
+    phase: Mutex<String>,
+    current_path: Mutex<String>,
+    live_preview: Mutex<Option<Arc<LivePreview>>>,
+}
+
+impl ScanProgress {
+    pub fn new() -> Self {
+        Self {
+            files: AtomicU64::new(0),
+            dirs: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            progress_bp: AtomicU32::new(0),
+            started_at: Instant::now(),
+            phase: Mutex::new("Подготовка сканирования...".to_owned()),
+            current_path: Mutex::new(String::new()),
+            live_preview: Mutex::new(None),
+        }
+    }
+
+    pub fn attach_live_preview(&self, preview: Arc<LivePreview>) {
+        *self.live_preview.lock() = Some(preview);
+    }
+
+    /// Poll a lightweight sorted snapshot for live growing treemap tiles (throttled to ~6.5 Hz).
+    pub fn poll_live_snapshot(&self, metric: SizeMetric) -> Option<(Box<DiskTree>, u64)> {
+        let preview = self.live_preview.lock().clone()?;
+        preview.poll_snapshot(metric, Duration::from_millis(150))
+    }
+
+    pub fn set_phase(&self, text: &str) {
+        *self.phase.lock() = text.to_owned();
+    }
+
+    pub fn set_current_path(&self, path: &str) {
+        let mut g = self.current_path.lock();
+        g.clear();
+        g.push_str(path);
+    }
+
+    pub fn phase(&self) -> String {
+        self.phase.lock().clone()
+    }
+
+    pub fn current_path(&self) -> String {
+        self.current_path.lock().clone()
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        (self.progress_bp.load(Ordering::Relaxed) as f32 / 10000.0).clamp(0.0, 1.0)
+    }
+}
+
+pub enum ScanStatus {
+    Finished(Box<DiskTree>),
+    Failed(String),
+    Cancelled,
+}
+
+/// Active background scan controller.
+pub struct ActiveScan {
+    pub target: ScanTarget,
+    pub progress: Arc<ScanProgress>,
+    cancel: Arc<AtomicBool>,
+    result_slot: Arc<Mutex<Option<ScanStatus>>>,
+    _join: Option<JoinHandle<()>>,
+}
+
+impl ActiveScan {
+    pub fn start(target: ScanTarget, sort_metric: SizeMetric, prefer_mft: bool) -> Self {
+        let progress = Arc::new(ScanProgress::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result_slot = Arc::new(Mutex::new(None));
+
+        let p_clone = Arc::clone(&progress);
+        let c_clone = Arc::clone(&cancel);
+        let r_clone = Arc::clone(&result_slot);
+        let t_clone = target.clone();
+
+        let join = std::thread::Builder::new()
+            .name("diskpulse-scanner".to_owned())
+            .spawn(move || {
+                let res = execute_scan(&t_clone, sort_metric, prefer_mft, &p_clone, &c_clone);
+                let final_status = if c_clone.load(Ordering::Relaxed) {
+                    ScanStatus::Cancelled
+                } else {
+                    match res {
+                        Ok(tree) => ScanStatus::Finished(Box::new(tree)),
+                        Err(e) => ScanStatus::Failed(e),
+                    }
+                };
+                *r_clone.lock() = Some(final_status);
+            })
+            .ok();
+
+        Self {
+            target,
+            progress,
+            cancel,
+            result_slot,
+            _join: join,
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn poll(&self) -> Option<ScanStatus> {
+        self.result_slot.lock().take()
+    }
+}
+
+fn execute_scan(
+    target: &ScanTarget,
+    sort_metric: SizeMetric,
+    prefer_mft: bool,
+    progress: &ScanProgress,
+    cancel: &AtomicBool,
+) -> Result<DiskTree, String> {
+    match target {
+        ScanTarget::LocalDrive(letter) => {
+            if prefer_mft {
+                match mft::scan_ntfs_mft(*letter, sort_metric, progress, cancel) {
+                    Ok(tree) => return Ok(tree),
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        return Err("Сканирование отменено".to_owned());
+                    }
+                    Err(_) => {
+                        // Seamless fallback to parallel Win32 scanner (e.g. non-admin or non-NTFS drive)
+                        progress.files.store(0, Ordering::Relaxed);
+                        progress.dirs.store(0, Ordering::Relaxed);
+                        progress.bytes.store(0, Ordering::Relaxed);
+                        progress.progress_bp.store(0, Ordering::Relaxed);
+                    }
+                }
+            }
+            let root = format!("{}:\\", letter.to_ascii_uppercase());
+            win32_walk::scan_win32_parallel(&root, false, sort_metric, progress, cancel)
+        }
+        ScanTarget::LocalFolder(path) => {
+            // If user selected a full drive root like `C:\`, try MFT when elevated!
+            let trimmed = path.trim();
+            if prefer_mft
+                && trimmed.len() <= 3
+                && trimmed.len() >= 2
+                && trimmed.as_bytes()[1] == b':'
+                && (trimmed.len() == 2 || trimmed.ends_with('\\'))
+            {
+                let letter = trimmed.chars().next().unwrap();
+                if let Ok(tree) = mft::scan_ntfs_mft(letter, sort_metric, progress, cancel) {
+                    return Ok(tree);
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Сканирование отменено".to_owned());
+                }
+            }
+            win32_walk::scan_win32_parallel(trimmed, false, sort_metric, progress, cancel)
+        }
+        ScanTarget::RemoteDomain {
+            host,
+            share,
+            subpath,
+            credentials,
+        } => {
+            let clean_host = sanitize_host(host);
+            if clean_host.is_empty() {
+                return Err("Укажите имя удалённого компьютера или IP-адрес.".to_owned());
+            }
+            let unc_share_root = build_unc_path(&clean_host, share, "");
+            let unc_full = build_unc_path(&clean_host, share, subpath);
+
+            if !credentials.is_empty() {
+                progress.set_phase("Аутентификация SMB в домене...");
+                ensure_remote_connection(&unc_share_root, credentials)?;
+            } else {
+                progress.set_phase("Подключение к удалённому ПК (SSO домена)...");
+            }
+
+            win32_walk::scan_win32_parallel(&unc_full, true, sort_metric, progress, cancel)
+        }
+    }
+}
