@@ -14,7 +14,7 @@ use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stro
 
 use crate::model::{
     format_bytes, format_bytes_short, format_count, format_duration, format_speed, DiskTree,
-    FileCategory, SizeMetric, NONE,
+    FileCategory, LiveSnapshot, SizeMetric, NONE,
 };
 use crate::scanner::remote::{enumerate_local_drives, DriveInfo};
 use crate::scanner::shell::{
@@ -73,6 +73,11 @@ pub struct DiskPulseApp {
     tree: Option<Box<DiskTree>>,
     is_live_preview: bool,
     tree_generation: u64,
+    live_snap_to_source: Vec<u32>,
+    live_focus_source: u32,
+    live_back_sources: Vec<u32>,
+    live_forward_sources: Vec<u32>,
+    live_expanded_sources: HashSet<u32>,
 
     // Navigation & selection
     current_root: u32,
@@ -124,6 +129,11 @@ impl DiskPulseApp {
             tree: None,
             is_live_preview: false,
             tree_generation: 0,
+            live_snap_to_source: Vec::new(),
+            live_focus_source: 0,
+            live_back_sources: Vec::new(),
+            live_forward_sources: Vec::new(),
+            live_expanded_sources: HashSet::new(),
             current_root: 0,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -182,6 +192,11 @@ impl DiskPulseApp {
         self.active_scan = Some(ActiveScan::start(target, self.size_metric, self.is_admin));
         self.tree = None;
         self.is_live_preview = true;
+        self.live_snap_to_source.clear();
+        self.live_focus_source = 0;
+        self.live_back_sources.clear();
+        self.live_forward_sources.clear();
+        self.live_expanded_sources.clear();
         self.current_root = 0;
         self.back_stack.clear();
         self.forward_stack.clear();
@@ -193,7 +208,62 @@ impl DiskPulseApp {
         self.zoom_transition = None;
         self.live_morph.reset();
         self.treemap_cache.invalidate();
+        self.treemap_cache.clear_context_target();
         self.sunburst_cache.invalidate();
+        self.sunburst_cache.clear_context_target();
+    }
+
+    fn apply_live_snapshot(&mut self, snap: LiveSnapshot) {
+        let sel_source = self
+            .selected_node
+            .and_then(|id| self.live_snap_to_source.get(id as usize).copied());
+        let tm_ctx_source = self
+            .treemap_cache
+            .context_target
+            .and_then(|id| self.live_snap_to_source.get(id as usize).copied());
+        let sb_ctx_source = self
+            .sunburst_cache
+            .context_target
+            .and_then(|id| self.live_snap_to_source.get(id as usize).copied());
+
+        let mut source_to_snap =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(snap.snap_to_source.len(), Default::default());
+        for (snap_id, &src_id) in snap.snap_to_source.iter().enumerate() {
+            source_to_snap.insert(src_id, snap_id as u32);
+        }
+
+        self.tree = Some(snap.tree);
+        self.live_snap_to_source = snap.snap_to_source;
+        self.current_root = snap.focus_snap_id;
+        self.is_live_preview = true;
+        self.tree_generation += 1;
+
+        self.selected_node = sel_source.and_then(|s| source_to_snap.get(&s).copied());
+        self.hovered_node = None;
+        self.treemap_cache.context_target =
+            tm_ctx_source.and_then(|s| source_to_snap.get(&s).copied());
+        self.sunburst_cache.context_target =
+            sb_ctx_source.and_then(|s| source_to_snap.get(&s).copied());
+        self.expanded_tree_nodes = self
+            .live_expanded_sources
+            .iter()
+            .filter_map(|s| source_to_snap.get(s).copied())
+            .collect();
+
+        self.treemap_cache.invalidate();
+        self.sunburst_cache.invalidate();
+    }
+
+    fn refresh_live_snapshot_now(&mut self) {
+        if let Some(ref scan) = self.active_scan {
+            if let Some((snap, _gen)) = scan.progress.take_live_snapshot_now(
+                self.live_focus_source,
+                &self.live_expanded_sources,
+                self.size_metric,
+            ) {
+                self.apply_live_snapshot(snap);
+            }
+        }
     }
 
     fn navigate_to(&mut self, target_id: u32, origin_rect: Option<Rect>, record_history: bool) {
@@ -220,6 +290,26 @@ impl DiskPulseApp {
             self.zoom_transition = Some(ZoomTransition::start(Rect::NOTHING, ZoomDirection::Out));
         }
 
+        // During live scan, re-focus immediately on the backing tree's permanent node ID!
+        if self.active_scan.is_some() && !self.live_snap_to_source.is_empty() {
+            if let Some(&target_src) = self.live_snap_to_source.get(target_id as usize) {
+                if record_history && target_src != self.live_focus_source {
+                    self.live_back_sources.push(self.live_focus_source);
+                    self.live_forward_sources.clear();
+                }
+                self.live_focus_source = target_src;
+                self.live_expanded_sources.clear();
+                self.expanded_tree_nodes.clear();
+                self.selected_node = None;
+                self.hovered_node = None;
+                self.live_morph.reset();
+                self.treemap_cache.clear_context_target();
+                self.sunburst_cache.clear_context_target();
+                self.refresh_live_snapshot_now();
+                return;
+            }
+        }
+
         if record_history {
             self.back_stack.push(self.current_root);
             self.forward_stack.clear();
@@ -230,7 +320,9 @@ impl DiskPulseApp {
         self.expanded_tree_nodes.clear();
         self.live_morph.reset();
         self.treemap_cache.invalidate();
+        self.treemap_cache.clear_context_target();
         self.sunburst_cache.invalidate();
+        self.sunburst_cache.clear_context_target();
     }
 
     fn go_up(&mut self) {
@@ -240,7 +332,8 @@ impl DiskPulseApp {
         let parent = self
             .tree
             .as_ref()
-            .map(|t| t.nodes[self.current_root as usize].parent)
+            .and_then(|t| t.nodes.get(self.current_root as usize))
+            .map(|n| n.parent)
             .unwrap_or(NONE);
         if parent != NONE {
             self.navigate_to(parent, None, true);
@@ -248,6 +341,25 @@ impl DiskPulseApp {
     }
 
     fn go_back(&mut self) {
+        if self.active_scan.is_some() {
+            if let Some(prev_src) = self.live_back_sources.pop() {
+                self.live_forward_sources.push(self.live_focus_source);
+                self.live_focus_source = prev_src;
+                self.live_expanded_sources.clear();
+                self.expanded_tree_nodes.clear();
+                self.selected_node = None;
+                self.hovered_node = None;
+                self.zoom_transition =
+                    Some(ZoomTransition::start(Rect::NOTHING, ZoomDirection::Out));
+                self.live_morph.reset();
+                self.treemap_cache.clear_context_target();
+                self.sunburst_cache.clear_context_target();
+                self.refresh_live_snapshot_now();
+            } else {
+                self.go_up();
+            }
+            return;
+        }
         if let Some(prev) = self.back_stack.pop() {
             self.forward_stack.push(self.current_root);
             self.navigate_to(prev, None, false);
@@ -257,6 +369,21 @@ impl DiskPulseApp {
     }
 
     fn go_forward(&mut self) {
+        if self.active_scan.is_some() {
+            if let Some(next_src) = self.live_forward_sources.pop() {
+                self.live_back_sources.push(self.live_focus_source);
+                self.live_focus_source = next_src;
+                self.live_expanded_sources.clear();
+                self.expanded_tree_nodes.clear();
+                self.selected_node = None;
+                self.hovered_node = None;
+                self.live_morph.reset();
+                self.treemap_cache.clear_context_target();
+                self.sunburst_cache.clear_context_target();
+                self.refresh_live_snapshot_now();
+            }
+            return;
+        }
         if let Some(next) = self.forward_stack.pop() {
             self.back_stack.push(self.current_root);
             self.navigate_to(next, None, false);
@@ -281,25 +408,33 @@ impl DiskPulseApp {
                 }
                 CanvasAction::RevealInExplorer(nid) => {
                     if let Some(ref tree) = self.tree {
-                        reveal_in_explorer(&tree.full_path(nid));
+                        if (nid as usize) < tree.nodes.len() {
+                            reveal_in_explorer(&tree.full_path(nid));
+                        }
                     }
                 }
                 CanvasAction::OpenTerminal(nid) => {
                     if let Some(ref tree) = self.tree {
-                        let is_dir = tree.nodes[nid as usize].is_dir();
-                        open_in_terminal(&tree.full_path(nid), is_dir);
+                        if (nid as usize) < tree.nodes.len() {
+                            let is_dir = tree.nodes[nid as usize].is_dir();
+                            open_in_terminal(&tree.full_path(nid), is_dir);
+                        }
                     }
                 }
                 CanvasAction::CopyPath(nid) => {
                     if let Some(ref tree) = self.tree {
-                        let path = tree.full_path(nid);
-                        ctx.copy_text(path.clone());
-                        self.notify(format!("Скопировано: {path}"), false);
+                        if (nid as usize) < tree.nodes.len() {
+                            let path = tree.full_path(nid);
+                            ctx.copy_text(path.clone());
+                            self.notify(format!("Скопировано: {path}"), false);
+                        }
                     }
                 }
                 CanvasAction::ShowProperties(nid) => {
                     if let Some(ref tree) = self.tree {
-                        show_properties(&tree.full_path(nid));
+                        if (nid as usize) < tree.nodes.len() {
+                            show_properties(&tree.full_path(nid));
+                        }
                     }
                 }
                 CanvasAction::RequestDelete(nid) => {
@@ -593,7 +728,9 @@ impl DiskPulseApp {
                 SizeMetric::Logical => SizeMetric::Allocated,
                 SizeMetric::Allocated => SizeMetric::Logical,
             };
-            if let Some(ref mut tree) = self.tree {
+            if self.active_scan.is_some() {
+                self.refresh_live_snapshot_now();
+            } else if let Some(ref mut tree) = self.tree {
                 tree.sort_children_by(self.size_metric);
                 self.tree_generation += 1;
                 self.treemap_cache.invalidate();
@@ -808,13 +945,23 @@ impl DiskPulseApp {
                                 self.show_sidebar = !self.show_sidebar;
                             }
 
-                            if vector_icon_button(ui, VectorIcon::Back, false, !self.back_stack.is_empty(), tokens)
+                            let can_back = if self.active_scan.is_some() {
+                                !self.live_back_sources.is_empty()
+                            } else {
+                                !self.back_stack.is_empty()
+                            };
+                            let can_fwd = if self.active_scan.is_some() {
+                                !self.live_forward_sources.is_empty()
+                            } else {
+                                !self.forward_stack.is_empty()
+                            };
+                            if vector_icon_button(ui, VectorIcon::Back, false, can_back, tokens)
                                 .on_hover_text("Назад (Alt+←)")
                                 .clicked()
                             {
                                 do_back = true;
                             }
-                            if vector_icon_button(ui, VectorIcon::Forward, false, !self.forward_stack.is_empty(), tokens)
+                            if vector_icon_button(ui, VectorIcon::Forward, false, can_fwd, tokens)
                                 .on_hover_text("Вперёд (Alt+→)")
                                 .clicked()
                             {
@@ -1474,8 +1621,13 @@ impl DiskPulseApp {
         let alpha = (rem.min(0.4) / 0.4).clamp(0.0, 1.0);
         let screen = ctx.screen_rect();
         let w = 380.0f32.min(screen.width() - 32.0);
-        // Anchored cleanly at top-right below toolbar so it NEVER overlaps bottom footer!
-        let top_y = if self.active_scan.is_some() { 96.0 } else { 52.0 };
+        // Anchored cleanly below topbar + optional scan bar + navbar so it NEVER overlaps controls or footer!
+        let top_y = match (self.active_scan.is_some(), self.tree.is_some()) {
+            (true, true) => 138.0,
+            (true, false) => 96.0,
+            (false, true) => 94.0,
+            (false, false) => 54.0,
+        };
         let rect = Rect::from_min_size(
             Pos2::new(screen.max.x - w - 16.0, screen.min.y + top_y),
             Vec2::new(w, 36.0),
@@ -1552,37 +1704,68 @@ impl eframe::App for DiskPulseApp {
                             .as_ref()
                             .map(|t| t.name_chain(self.current_root))
                             .unwrap_or_default();
-                        let prev_back_chains: Vec<Vec<String>> = self
-                            .tree
-                            .as_ref()
-                            .map(|t| {
-                                self.back_stack
-                                    .iter()
-                                    .map(|&id| t.name_chain(id))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
 
                         let dur = new_tree.scan_duration_secs;
                         let files = new_tree.nodes[0].file_count;
                         let engine = new_tree.engine_name.clone();
-                        let restored_root = new_tree.find_node_by_chain(&prev_chain);
-                        let restored_back: Vec<u32> = prev_back_chains
+
+                        // For Win32 Parallel, `live_focus_source` is the EXACT node index in `new_tree`!
+                        let restored_root = if self.live_focus_source != 0
+                            && (self.live_focus_source as usize) < new_tree.nodes.len()
+                            && new_tree.nodes[self.live_focus_source as usize].is_dir()
+                            && prev_chain
+                                .last()
+                                .map(|nm| {
+                                    new_tree
+                                        .node_name(self.live_focus_source)
+                                        .eq_ignore_ascii_case(nm)
+                                })
+                                .unwrap_or(true)
+                        {
+                            self.live_focus_source
+                        } else {
+                            new_tree.find_node_by_chain(&prev_chain)
+                        };
+
+                        let restored_back: Vec<u32> = self
+                            .live_back_sources
                             .iter()
-                            .map(|ch| new_tree.find_node_by_chain(ch))
-                            .filter(|&id| id != restored_root)
+                            .copied()
+                            .filter(|&id| {
+                                (id as usize) < new_tree.nodes.len()
+                                    && new_tree.nodes[id as usize].is_dir()
+                                    && id != restored_root
+                            })
                             .collect();
+                        let restored_fwd: Vec<u32> = self
+                            .live_forward_sources
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                (id as usize) < new_tree.nodes.len()
+                                    && new_tree.nodes[id as usize].is_dir()
+                                    && id != restored_root
+                            })
+                            .collect();
+
+                        self.live_snap_to_source.clear();
+                        self.live_focus_source = 0;
+                        self.live_back_sources.clear();
+                        self.live_forward_sources.clear();
+                        self.live_expanded_sources.clear();
 
                         self.tree = Some(new_tree);
                         self.tree_generation += 1;
                         self.current_root = restored_root;
                         self.back_stack = restored_back;
-                        self.forward_stack.clear();
+                        self.forward_stack = restored_fwd;
                         self.selected_node = None;
                         self.hovered_node = None;
                         self.expanded_tree_nodes.clear();
                         self.treemap_cache.invalidate();
+                        self.treemap_cache.clear_context_target();
                         self.sunburst_cache.invalidate();
+                        self.sunburst_cache.clear_context_target();
                         self.notify(
                             format!(
                                 "Готово за {dur:.2} с ({} файлов • {engine})",
@@ -1593,27 +1776,56 @@ impl eframe::App for DiskPulseApp {
                     }
                     ScanStatus::Failed(err) => {
                         self.tree = None;
+                        self.live_snap_to_source.clear();
+                        self.live_focus_source = 0;
+                        self.live_back_sources.clear();
+                        self.live_forward_sources.clear();
+                        self.live_expanded_sources.clear();
+                        self.treemap_cache.clear_context_target();
+                        self.sunburst_cache.clear_context_target();
                         self.notify(err, true);
                     }
                     ScanStatus::Cancelled => {
+                        // Remap live history into static snapshot IDs so Back/Forward keep working
+                        let mut source_to_snap = rustc_hash::FxHashMap::default();
+                        for (snap_id, &src_id) in self.live_snap_to_source.iter().enumerate() {
+                            source_to_snap.insert(src_id, snap_id as u32);
+                        }
+                        self.back_stack = self
+                            .live_back_sources
+                            .iter()
+                            .filter_map(|s| source_to_snap.get(s).copied())
+                            .filter(|&id| id != self.current_root)
+                            .collect();
+                        self.forward_stack = self
+                            .live_forward_sources
+                            .iter()
+                            .filter_map(|s| source_to_snap.get(s).copied())
+                            .filter(|&id| id != self.current_root)
+                            .collect();
+                        if let Some(ref mut tree) = self.tree {
+                            tree.engine_name = tree
+                                .engine_name
+                                .replace("(в реальном времени)", "(остановлено)");
+                        }
+                        self.live_snap_to_source.clear();
+                        self.live_focus_source = 0;
+                        self.live_back_sources.clear();
+                        self.live_forward_sources.clear();
+                        self.live_expanded_sources.clear();
+                        self.treemap_cache.invalidate();
+                        self.sunburst_cache.invalidate();
                         self.notify("Сканирование остановлено (показаны собранные данные)", false);
                     }
                 }
             } else {
-                // Stream live growing preview snapshot while preserving user's current folder & navigation!
-                if let Some((live_tree, _gen)) = scan.progress.poll_live_snapshot(self.size_metric) {
-                    if (self.current_root as usize) >= live_tree.nodes.len()
-                        || !live_tree.nodes[self.current_root as usize].is_dir()
-                    {
-                        self.current_root = 0;
-                        self.back_stack.clear();
-                        self.forward_stack.clear();
-                    }
-                    self.tree = Some(live_tree);
-                    self.is_live_preview = true;
-                    self.tree_generation += 1;
-                    self.treemap_cache.invalidate();
-                    self.sunburst_cache.invalidate();
+                // Stream focused live snapshot centered on whichever folder the user is browsing!
+                if let Some((snap, _gen)) = scan.progress.poll_live_snapshot(
+                    self.live_focus_source,
+                    &self.live_expanded_sources,
+                    self.size_metric,
+                ) {
+                    self.apply_live_snapshot(snap);
                 }
                 ctx.request_repaint_after(Duration::from_millis(33));
             }
@@ -1659,7 +1871,14 @@ impl eframe::App for DiskPulseApp {
 
         // Left synchronized Tree Panel (collapsible)
         let mut collected_actions = Vec::new();
+        let mut live_expanded_grew = false;
         if self.show_sidebar && self.tree.is_some() {
+            let prev_exp_count = self.expanded_tree_nodes.len();
+            let prev_exp_copy = if self.active_scan.is_some() {
+                Some(self.expanded_tree_nodes.clone())
+            } else {
+                None
+            };
             let tree_ref = self.tree.as_ref().unwrap();
             egui::SidePanel::left("diskpulse_tree_sidebar")
                 .resizable(true)
@@ -1687,10 +1906,23 @@ impl eframe::App for DiskPulseApp {
                     );
                     collected_actions.extend(acts);
                 });
+            if let Some(prev) = prev_exp_copy {
+                if prev != self.expanded_tree_nodes && !self.live_snap_to_source.is_empty() {
+                    self.live_expanded_sources = self
+                        .expanded_tree_nodes
+                        .iter()
+                        .filter_map(|&snap_id| self.live_snap_to_source.get(snap_id as usize).copied())
+                        .collect();
+                    if self.expanded_tree_nodes.len() > prev_exp_count {
+                        live_expanded_grew = true;
+                    }
+                }
+            }
         }
 
         // Main Visualization Canvas
         let mut needs_motion_repaint = false;
+        let mut jump_to_treemap = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1723,6 +1955,11 @@ impl eframe::App for DiskPulseApp {
                     }
                 } else {
                     let tree_ref = self.tree.as_ref().unwrap();
+                    let stable_ids = if self.live_snap_to_source.is_empty() {
+                        None
+                    } else {
+                        Some(self.live_snap_to_source.as_slice())
+                    };
                     match self.view_mode {
                         ViewMode::Treemap => {
                             let params = TreemapViewParams {
@@ -1738,6 +1975,7 @@ impl eframe::App for DiskPulseApp {
                                 search_query: &self.search_query,
                                 show_free_space: self.show_free_space,
                                 is_live_scanning: self.is_live_preview,
+                                stable_ids,
                             };
                             let (acts, animating) = show_treemap_canvas(
                                 ui,
@@ -1763,25 +2001,35 @@ impl eframe::App for DiskPulseApp {
                                 search_query: &self.search_query,
                                 show_free_space: self.show_free_space,
                                 is_live_scanning: self.is_live_preview,
+                                stable_ids,
                             };
                             let acts = show_sunburst_canvas(ui, &mut self.sunburst_cache, &params);
                             collected_actions.extend(acts);
                         }
                         ViewMode::TopFiles => {
-                            let acts = show_top_files_view(
+                            let (acts, jump) = show_top_files_view(
                                 ui,
                                 tree_ref,
                                 self.size_metric,
+                                self.selected_node,
                                 &self.search_query,
+                                self.is_live_preview,
                                 &tokens,
                             );
                             collected_actions.extend(acts);
+                            jump_to_treemap = jump;
                         }
                     }
                 }
             });
 
         self.handle_actions(ctx, collected_actions);
+        if live_expanded_grew && !self.live_expanded_sources.is_empty() {
+            self.refresh_live_snapshot_now();
+        }
+        if jump_to_treemap {
+            self.view_mode = ViewMode::Treemap;
+        }
 
         // Remote Domain PC Modal
         if let Some(remote_target) = self.remote_dialog.show(ctx, &tokens) {

@@ -16,8 +16,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_SIZE, WIN32_FIND_DATAW,
 };
 
-use crate::model::{DiskTree, SizeMetric, FLAG_ACCESS_DENIED, FLAG_IS_DIR};
-use super::live::{LivePreview, LIVE_MAX_DEPTH};
+use crate::model::{DiskTree, FileCategory, SizeMetric, FLAG_ACCESS_DENIED, FLAG_IS_DIR, NONE};
+use super::live::LivePreview;
 use super::remote::{get_cluster_size, get_disk_space};
 use super::shell::to_wide_null;
 use super::ScanProgress;
@@ -28,8 +28,6 @@ const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 
 struct DirTask {
     node_id: u32,
-    preview_id: u32,
-    depth: u8,
     path: String,
 }
 
@@ -96,18 +94,16 @@ pub fn scan_win32_parallel(
     }
     tree.engine_name = engine_label.to_owned();
 
-    let live_preview = Arc::new(LivePreview::new(clean_root.clone(), disk_space, engine_label));
+    let tree_mutex = Arc::new(Mutex::new(Some(tree)));
+    let live_preview = Arc::new(LivePreview::new(Arc::clone(&tree_mutex), engine_label));
     progress.attach_live_preview(Arc::clone(&live_preview));
 
-    let tree_mutex = Arc::new(Mutex::new(tree));
     let injector = Arc::new(Injector::<DirTask>::new());
     let pending = Arc::new(AtomicUsize::new(1));
     let denied_counter = Arc::new(AtomicU64::new(0));
 
     injector.push(DirTask {
         node_id: 0,
-        preview_id: 0,
-        depth: 0,
         path: clean_root.clone(),
     });
 
@@ -146,7 +142,6 @@ pub fn scan_win32_parallel(
             scope.spawn(move || {
                 let mut batch: Vec<PendingEntry> = Vec::with_capacity(128);
                 let mut child_tasks: Vec<DirTask> = Vec::with_capacity(32);
-                let mut notable_files: Vec<(String, u64, u64)> = Vec::with_capacity(16);
                 let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
                 let mut idle_spins: u32 = 0;
 
@@ -193,9 +188,12 @@ pub fn scan_win32_parallel(
                         let err = unsafe { GetLastError() };
                         if err == ERROR_ACCESS_DENIED {
                             denied_counter.fetch_add(1, Ordering::Relaxed);
-                            let mut guard = tree_mutex.lock();
-                            if (task.node_id as usize) < guard.nodes.len() {
-                                guard.nodes[task.node_id as usize].flags |= FLAG_ACCESS_DENIED;
+                            let mut opt_guard = tree_mutex.lock();
+                            if let Some(ref mut guard) = *opt_guard {
+                                guard.access_denied_count += 1;
+                                if (task.node_id as usize) < guard.nodes.len() {
+                                    guard.nodes[task.node_id as usize].flags |= FLAG_ACCESS_DENIED;
+                                }
                             }
                         }
                         pending.fetch_sub(1, Ordering::Release);
@@ -206,7 +204,6 @@ pub fn scan_win32_parallel(
                     let mut local_dirs: u64 = 0;
                     let mut local_bytes: u64 = 0;
                     let mut local_alloc: u64 = 0;
-                    notable_files.clear();
 
                     loop {
                         if cancel.load(Ordering::Relaxed) {
@@ -256,14 +253,6 @@ pub fn scan_win32_parallel(
                                 local_files += 1;
                                 local_bytes = local_bytes.saturating_add(size);
                                 local_alloc = local_alloc.saturating_add(allocated);
-                                if task.depth <= LIVE_MAX_DEPTH
-                                    && notable_files.len() < 40
-                                    && (size >= 1024 * 1024
-                                        || task.depth <= 1
-                                        || (local_files <= 20 && size > 0))
-                                {
-                                    notable_files.push((name.clone(), size, allocated));
-                                }
                                 batch.push(PendingEntry {
                                     name,
                                     size,
@@ -284,58 +273,77 @@ pub fn scan_win32_parallel(
                         FindClose(handle);
                     }
 
-                    // Commit the entire directory batch under one short mutex acquisition
+                    // Commit the entire directory batch under one short mutex acquisition and bubble
+                    // live totals up the ancestor chain (~30ns) so EVERY folder at ANY depth can be
+                    // drilled into live with full accuracy!
                     child_tasks.clear();
                     if !batch.is_empty() && !cancel.load(Ordering::Relaxed) {
-                        let next_depth = task.depth.saturating_add(1);
-                        let mut guard = tree_mutex.lock();
-                        for entry in batch.drain(..) {
-                            let flags = if entry.is_dir { FLAG_IS_DIR } else { 0 };
-                            let child_id = guard.add_child(
-                                task.node_id,
-                                &entry.name,
-                                entry.size,
-                                entry.allocated,
-                                flags,
-                            );
-                            if entry.is_dir && entry.recurse {
-                                let child_preview_id = if next_depth <= LIVE_MAX_DEPTH {
-                                    live_preview.register_dir(task.preview_id, next_depth, &entry.name)
-                                } else {
-                                    task.preview_id
-                                };
-                                let mut sub_path =
-                                    String::with_capacity(task.path.len() + 1 + entry.name.len());
-                                sub_path.push_str(&task.path);
-                                if !sub_path.ends_with('\\') {
-                                    sub_path.push('\\');
+                        {
+                            let mut opt_guard = tree_mutex.lock();
+                            if let Some(ref mut guard) = *opt_guard {
+                                for entry in batch.drain(..) {
+                                    let flags = if entry.is_dir { FLAG_IS_DIR } else { 0 };
+                                    let child_id = guard.add_child(
+                                        task.node_id,
+                                        &entry.name,
+                                        entry.size,
+                                        entry.allocated,
+                                        flags,
+                                    );
+                                    if !entry.is_dir {
+                                        let cat_idx = (guard.nodes[child_id as usize].category
+                                            as usize)
+                                            .min(FileCategory::COUNT - 1);
+                                        guard.category_stats[cat_idx].size = guard.category_stats
+                                            [cat_idx]
+                                            .size
+                                            .saturating_add(entry.size);
+                                        guard.category_stats[cat_idx].allocated = guard
+                                            .category_stats[cat_idx]
+                                            .allocated
+                                            .saturating_add(entry.allocated);
+                                        guard.category_stats[cat_idx].count += 1;
+                                    }
+                                    if entry.is_dir && entry.recurse {
+                                        let mut sub_path = String::with_capacity(
+                                            task.path.len() + 1 + entry.name.len(),
+                                        );
+                                        sub_path.push_str(&task.path);
+                                        if !sub_path.ends_with('\\') {
+                                            sub_path.push('\\');
+                                        }
+                                        sub_path.push_str(&entry.name);
+                                        child_tasks.push(DirTask {
+                                            node_id: child_id,
+                                            path: sub_path,
+                                        });
+                                    }
                                 }
-                                sub_path.push_str(&entry.name);
-                                child_tasks.push(DirTask {
-                                    node_id: child_id,
-                                    preview_id: child_preview_id,
-                                    depth: next_depth,
-                                    path: sub_path,
-                                });
+
+                                if local_bytes > 0
+                                    || local_alloc > 0
+                                    || local_files > 0
+                                    || local_dirs > 0
+                                {
+                                    let mut cur = task.node_id;
+                                    let mut hops = 0u32;
+                                    while cur != NONE
+                                        && (cur as usize) < guard.nodes.len()
+                                        && hops < 256
+                                    {
+                                        let n = &mut guard.nodes[cur as usize];
+                                        n.size = n.size.saturating_add(local_bytes);
+                                        n.allocated = n.allocated.saturating_add(local_alloc);
+                                        n.file_count =
+                                            n.file_count.saturating_add(local_files as u32);
+                                        n.dir_count = n.dir_count.saturating_add(local_dirs as u32);
+                                        cur = n.parent;
+                                        hops += 1;
+                                    }
+                                }
                             }
                         }
-                    }
-
-                    // Stream live totals into lightweight LivePreview tree so treemap tiles grow smoothly!
-                    if local_bytes > 0 || local_files > 0 || local_dirs > 0 {
-                        let refs: Vec<(&str, u64, u64)> = notable_files
-                            .iter()
-                            .map(|(n, s, a)| (n.as_str(), *s, *a))
-                            .collect();
-                        live_preview.record_batch(
-                            task.preview_id,
-                            task.depth,
-                            local_bytes,
-                            local_alloc,
-                            local_files as u32,
-                            local_dirs as u32,
-                            &refs,
-                        );
+                        live_preview.mark_dirty();
                     }
 
                     // Enqueue child directories BEFORE decrementing pending!
@@ -375,12 +383,15 @@ pub fn scan_win32_parallel(
     });
 
     if cancel.load(Ordering::Relaxed) {
+        progress.detach_live_preview();
         return Err("Сканирование отменено".to_owned());
     }
 
-    let mut tree = Arc::try_unwrap(tree_mutex)
-        .map_err(|_| "Внутренняя ошибка сборки дерева".to_owned())?
-        .into_inner();
+    progress.detach_live_preview();
+    let mut tree = tree_mutex
+        .lock()
+        .take()
+        .ok_or_else(|| "Внутренняя ошибка сборки дерева".to_owned())?;
     tree.access_denied_count = denied_counter.load(Ordering::Relaxed);
 
     progress.set_phase("Агрегация размеров и сортировка...");

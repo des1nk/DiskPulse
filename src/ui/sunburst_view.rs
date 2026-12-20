@@ -24,6 +24,7 @@ pub struct SunburstViewParams<'a> {
     pub search_query: &'a str,
     pub show_free_space: bool,
     pub is_live_scanning: bool,
+    pub stable_ids: Option<&'a [u32]>,
 }
 
 /// Render the interactive concentric Radial Sunburst Chart (DaisyDisk-style).
@@ -49,6 +50,7 @@ pub fn show_sunburst_canvas(
         params.metric,
         params.show_free_space,
         params.generation,
+        params.stable_ids,
     );
 
     let pointer_pos = response.hover_pos();
@@ -64,7 +66,12 @@ pub fn show_sunburst_canvas(
     let highlight_node = hovered_node_id.or(params.external_hover);
 
     if response.clicked() {
-        if let Some(arc) = hovered_arc {
+        let click_pos = response.interact_pointer_pos().or(pointer_pos);
+        let click_arc = click_pos.and_then(|p| cache.hit_test(p, center)).copied();
+        let click_hub = click_pos
+            .map(|p| p.distance(center) < cache.hub_radius)
+            .unwrap_or(false);
+        if let Some(arc) = click_arc {
             if !is_virtual_node(arc.node_id) {
                 if arc.is_dir {
                     actions.push(CanvasAction::DrillDown {
@@ -75,7 +82,7 @@ pub fn show_sunburst_canvas(
                     actions.push(CanvasAction::Select(arc.node_id));
                 }
             }
-        } else if hovered_hub && params.current_root != 0 {
+        } else if click_hub && params.current_root != 0 {
             actions.push(CanvasAction::GoUp);
         }
     }
@@ -88,7 +95,9 @@ pub fn show_sunburst_canvas(
             .map(|a| a.node_id)
             .filter(|&id| !is_virtual_node(id));
     }
-    let context_target = cache.context_target;
+    let context_target = cache
+        .context_target
+        .filter(|&id| (id as usize) < params.tree.nodes.len());
     let arcs = &cache.arcs;
 
     response.context_menu(|ui| {
@@ -143,7 +152,13 @@ pub fn show_sunburst_canvas(
                 painter.text(
                     pos,
                     Align2::CENTER_CENTER,
-                    if is_free { "Свободно" } else { "Система" },
+                    if is_free {
+                        "Свободно"
+                    } else if params.is_live_scanning {
+                        "Сканируется..."
+                    } else {
+                        "Система"
+                    },
                     FontId::proportional(10.5),
                     params.tokens.text_primary,
                 );
@@ -237,16 +252,20 @@ pub fn show_sunburst_canvas(
     );
 
     // Center hub info (shows hovered item live, or current root folder)
-    let display_id = highlight_node.unwrap_or(params.current_root);
+    let display_id = highlight_node
+        .filter(|&id| is_virtual_node(id) || (id as usize) < params.tree.nodes.len())
+        .unwrap_or(params.current_root);
     let max_hub_w = cache.hub_radius * 1.65;
     let (hub_title, hub_size_str, hub_sub) = if is_virtual_node(display_id) {
         let (free_b, unacc_b) = params.tree.virtual_volume_blocks(params.metric);
         if display_id == VIRTUAL_FREE {
             ("Свободно".to_owned(), format_bytes(free_b), "Свободное место".to_owned())
+        } else if params.is_live_scanning {
+            ("Сканируется".to_owned(), format_bytes(unacc_b), "Идёт обход диска...".to_owned())
         } else {
             ("Система".to_owned(), format_bytes(unacc_b), "Недоступно / VSS".to_owned())
         }
-    } else {
+    } else if (display_id as usize) < params.tree.nodes.len() {
         let disp_node = &params.tree.nodes[display_id as usize];
         let disp_name = params.tree.node_name(display_id);
         let sub = if hovered_hub && params.current_root != 0 {
@@ -261,6 +280,8 @@ pub fn show_sunburst_canvas(
             format_bytes(disp_node.metric_size(params.metric)),
             sub,
         )
+    } else {
+        (String::new(), String::new(), String::new())
     };
 
     painter.text(
@@ -294,6 +315,7 @@ pub fn show_sunburst_canvas(
             params.current_root,
             arc.node_id,
             params.metric,
+            params.is_live_scanning,
             params.tokens,
         );
     }

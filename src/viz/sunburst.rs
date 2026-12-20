@@ -42,6 +42,11 @@ impl SunburstCache {
         self.key = None;
     }
 
+    pub fn clear_context_target(&mut self) {
+        self.context_target = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_layout(
         &mut self,
         tree: &DiskTree,
@@ -50,6 +55,7 @@ impl SunburstCache {
         metric: SizeMetric,
         show_free_space: bool,
         generation: u64,
+        stable_ids: Option<&[u32]>,
     ) {
         let key = SunburstKey {
             root_id,
@@ -68,6 +74,7 @@ impl SunburstCache {
         let ring_thickness = ((max_radius - self.hub_radius) / MAX_RINGS as f32).max(16.0);
 
         if max_radius >= 70.0 && (root_id as usize) < tree.nodes.len() {
+            let root_seed = resolve_stable(root_id, stable_ids);
             self.build_ring(
                 tree,
                 root_id,
@@ -79,7 +86,8 @@ impl SunburstCache {
                 ring_thickness,
                 metric,
                 show_free_space,
-                root_id,
+                root_seed,
+                stable_ids,
             );
         }
 
@@ -118,6 +126,7 @@ impl SunburstCache {
         metric: SizeMetric,
         show_free_space: bool,
         top_seed: u32,
+        stable_ids: Option<&[u32]>,
     ) {
         if depth >= max_rings || self.arcs.len() > 1500 {
             return;
@@ -192,7 +201,8 @@ impl SunburstCache {
             }
 
             let node = &tree.nodes[child_id as usize];
-            let seed = if depth == 0 { child_id } else { top_seed };
+            let stable = resolve_stable(child_id, stable_ids);
+            let seed = if depth == 0 { stable } else { top_seed };
             let is_dir = node.is_dir();
 
             self.arcs.push(SunburstArc {
@@ -219,8 +229,19 @@ impl SunburstCache {
                     metric,
                     false,
                     seed,
+                    stable_ids,
                 );
             }
         }
     }
+}
+
+#[inline]
+fn resolve_stable(node_id: u32, stable_ids: Option<&[u32]>) -> u32 {
+    if is_virtual_node(node_id) {
+        return node_id;
+    }
+    stable_ids
+        .and_then(|map| map.get(node_id as usize).copied())
+        .unwrap_or(node_id)
 }

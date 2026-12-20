@@ -143,14 +143,18 @@ pub fn show_category_strip(
 }
 
 /// Full-canvas analytics view: Top 150 Largest Files + Top Extensions table.
+/// Returns `(actions, jump_to_treemap)`.
 pub fn show_top_files_view(
     ui: &mut egui::Ui,
     tree: &DiskTree,
     metric: SizeMetric,
+    selected_node: Option<u32>,
     search_query: &str,
+    is_live_scanning: bool,
     tokens: &ThemeTokens,
-) -> Vec<CanvasAction> {
+) -> (Vec<CanvasAction>, bool) {
     let mut actions = Vec::new();
+    let mut jump_to_map = false;
     let q = search_query.trim().to_ascii_lowercase();
 
     let total_w = ui.available_width();
@@ -165,17 +169,22 @@ pub fn show_top_files_view(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.label(
-                    egui::RichText::new("Крупнейшие файлы")
-                        .strong()
-                        .size(14.0)
-                        .color(tokens.text_primary),
+                    egui::RichText::new(if is_live_scanning {
+                        "Крупнейшие файлы (найденные в текущей ветке)"
+                    } else {
+                        "Крупнейшие файлы"
+                    })
+                    .strong()
+                    .size(14.0)
+                    .color(tokens.text_primary),
                 );
                 ui.add_space(4.0);
 
-                let filtered: Vec<u32> = tree
+                let mut filtered: Vec<u32> = tree
                     .largest_files
                     .iter()
                     .copied()
+                    .filter(|&nid| (nid as usize) < tree.nodes.len())
                     .filter(|&nid| {
                         if q.is_empty() {
                             return true;
@@ -187,6 +196,25 @@ pub fn show_top_files_view(
                         }
                     })
                     .collect();
+                filtered.sort_unstable_by(|&a, &b| {
+                    tree.nodes[b as usize]
+                        .metric_size(metric)
+                        .cmp(&tree.nodes[a as usize].metric_size(metric))
+                });
+
+                if filtered.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new(if is_live_scanning {
+                            "Идёт сбор крупных файлов..."
+                        } else {
+                            "Файлы не найдены по текущему фильтру"
+                        })
+                        .size(12.5)
+                        .color(tokens.text_muted),
+                    );
+                    return;
+                }
 
                 let max_sz = filtered
                     .first()
@@ -206,13 +234,16 @@ pub fn show_top_files_view(
                             let sz = node.metric_size(metric);
                             let frac = (sz as f64 / max_sz as f64) as f32;
                             let col = category_color(node.category(), tokens.mode);
+                            let is_sel = selected_node == Some(nid);
 
                             let (rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), 34.0),
                                 Sense::click(),
                             );
                             let p = ui.painter_at(rect);
-                            let bg = if resp.hovered() {
+                            let bg = if is_sel {
+                                tokens.bg_selected
+                            } else if resp.hovered() {
                                 tokens.bg_hover
                             } else {
                                 tokens.bg_card
@@ -221,7 +252,10 @@ pub fn show_top_files_view(
                             p.rect_stroke(
                                 rect,
                                 CornerRadius::same(6),
-                                Stroke::new(1.0_f32, tokens.border),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if is_sel { tokens.accent } else { tokens.border },
+                                ),
                                 StrokeKind::Inside,
                             );
 
@@ -281,7 +315,26 @@ pub fn show_top_files_view(
                                 actions.push(CanvasAction::RevealInExplorer(nid));
                             }
                             resp.context_menu(|ui| {
-                                show_node_context_menu(ui, tree, nid, false, &mut actions);
+                                if ui.button("⊞ Показать на карте плиток").clicked() {
+                                    let parent = node.parent;
+                                    if parent != crate::model::NONE {
+                                        actions.push(CanvasAction::DrillDown {
+                                            node_id: parent,
+                                            origin_rect: None,
+                                        });
+                                    }
+                                    actions.push(CanvasAction::Select(nid));
+                                    jump_to_map = true;
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                show_node_context_menu(
+                                    ui,
+                                    tree,
+                                    nid,
+                                    is_live_scanning,
+                                    &mut actions,
+                                );
                             });
                         }
                     });
@@ -304,13 +357,36 @@ pub fn show_top_files_view(
                 ui.add_space(4.0);
 
                 let total_bytes = tree.nodes[0].metric_size(metric).max(1) as f64;
-                let top_exts = &tree.ext_stats[..tree.ext_stats.len().min(80)];
+                let mut ext_indices: Vec<usize> = (0..tree.ext_stats.len()).collect();
+                ext_indices.sort_unstable_by(|&a, &b| {
+                    let sa = match metric {
+                        SizeMetric::Logical => tree.ext_stats[a].size,
+                        SizeMetric::Allocated => tree.ext_stats[a].allocated,
+                    };
+                    let sb = match metric {
+                        SizeMetric::Logical => tree.ext_stats[b].size,
+                        SizeMetric::Allocated => tree.ext_stats[b].allocated,
+                    };
+                    sb.cmp(&sa)
+                });
+                ext_indices.truncate(80);
+
+                if ext_indices.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(
+                        egui::RichText::new("Нет данных по расширениям")
+                            .size(12.0)
+                            .color(tokens.text_muted),
+                    );
+                    return;
+                }
 
                 egui::ScrollArea::vertical()
                     .id_salt("top_exts_scroll")
                     .auto_shrink([false, false])
-                    .show_rows(ui, 28.0, top_exts.len(), |ui, range| {
-                        for stat in &top_exts[range] {
+                    .show_rows(ui, 28.0, ext_indices.len(), |ui, range| {
+                        for &ei in &ext_indices[range] {
+                            let stat = &tree.ext_stats[ei];
                             let sz = match metric {
                                 SizeMetric::Logical => stat.size,
                                 SizeMetric::Allocated => stat.allocated,
@@ -361,5 +437,5 @@ pub fn show_top_files_view(
         );
     });
 
-    actions
+    (actions, jump_to_map)
 }

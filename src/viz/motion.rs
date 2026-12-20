@@ -190,6 +190,12 @@ impl LiveTileMorph {
         self.last_frame = None;
     }
 
+    /// Current visually displayed rect of a tile (for pixel-accurate live hit-testing & hover glow).
+    #[inline]
+    pub fn visual_rect(&self, stable_id: u32, fallback: Rect) -> Rect {
+        self.displayed.get(&stable_id).copied().unwrap_or(fallback)
+    }
+
     /// Advance smooth interpolation for a live tile; returns `(screen_rect, still_moving)`.
     pub fn step_tile(&mut self, node_id: u32, target: Rect, dt: f32) -> (Rect, bool) {
         let speed = 1.0 - (-16.0 * dt).exp();

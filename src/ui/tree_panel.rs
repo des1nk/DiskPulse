@@ -29,6 +29,9 @@ pub fn show_tree_panel(
     tokens: &ThemeTokens,
 ) -> Vec<CanvasAction> {
     let mut actions = Vec::new();
+    if (current_root as usize) >= tree.nodes.len() {
+        return actions;
+    }
     let trimmed_q = search_query.trim();
 
     if !trimmed_q.is_empty() {
@@ -155,7 +158,7 @@ pub fn show_tree_panel(
     // Flatten visible rows starting from `current_root` children (fast, bounded to visible expanded tree)
     let mut rows = Vec::with_capacity(256);
     let root_size = tree.nodes[current_root as usize].metric_size(metric).max(1);
-    collect_visible_rows(tree, current_root, 0, root_size, expanded, &mut rows, 4000);
+    collect_visible_rows(tree, current_root, 0, root_size, metric, expanded, &mut rows, 4000);
 
     if rows.is_empty() {
         ui.add_space(16.0);
@@ -217,7 +220,11 @@ pub fn show_tree_panel(
                     Pos2::new(x - 2.0, rect.min.y),
                     Vec2::new(16.0, row_height),
                 );
-                if node.is_dir() && node.first_child != crate::model::NONE {
+                let has_children = node.is_dir()
+                    && (node.first_child != crate::model::NONE
+                        || node.file_count > 0
+                        || node.dir_count > 0);
+                if has_children {
                     let c = chevron_rect.center();
                     let pts = if is_exp {
                         vec![
@@ -284,7 +291,7 @@ pub fn show_tree_panel(
                         .interact_pointer_pos()
                         .map(|p| chevron_rect.contains(p))
                         .unwrap_or(false);
-                    if clicked_chevron && node.is_dir() {
+                    if clicked_chevron && has_children {
                         if is_exp {
                             expanded.remove(&row.node_id);
                         } else {
@@ -314,11 +321,13 @@ pub fn show_tree_panel(
     actions
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_visible_rows(
     tree: &DiskTree,
     parent_id: u32,
     depth: u16,
     parent_size: u64,
+    metric: SizeMetric,
     expanded: &HashSet<u32>,
     out: &mut Vec<FlatRow>,
     max_rows: usize,
@@ -339,8 +348,8 @@ fn collect_visible_rows(
         shown += 1;
         let node = &tree.nodes[child as usize];
         if node.is_dir() && expanded.contains(&child) {
-            let child_sz = node.size.max(node.allocated).max(1);
-            collect_visible_rows(tree, child, depth + 1, child_sz, expanded, out, max_rows);
+            let child_sz = node.metric_size(metric).max(1);
+            collect_visible_rows(tree, child, depth + 1, child_sz, metric, expanded, out, max_rows);
         }
     }
 }

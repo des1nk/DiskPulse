@@ -6,6 +6,8 @@ use crate::model::{is_virtual_node, DiskTree, SizeMetric, VIRTUAL_FREE, VIRTUAL_
 #[derive(Clone, Copy, Debug)]
 pub struct TreemapTile {
     pub node_id: u32,
+    /// Stable node identifier across live snapshots (prevents color flicker & morph jumps).
+    pub stable_id: u32,
     pub rect: Rect,
     pub depth: u8,
     pub is_dir: bool,
@@ -39,6 +41,10 @@ impl TreemapCache {
         self.key = None;
     }
 
+    pub fn clear_context_target(&mut self) {
+        self.context_target = None;
+    }
+
     /// Ensure cached layout matches current parameters.
     #[allow(clippy::too_many_arguments)]
     pub fn ensure_layout(
@@ -50,6 +56,7 @@ impl TreemapCache {
         max_depth: u8,
         show_free_space: bool,
         generation: u64,
+        stable_ids: Option<&[u32]>,
     ) {
         let key = LayoutKey {
             root_id,
@@ -69,6 +76,7 @@ impl TreemapCache {
         self.tiles.clear();
         if canvas.width() >= 12.0 && canvas.height() >= 12.0 && (root_id as usize) < tree.nodes.len()
         {
+            let root_seed = resolve_stable(root_id, stable_ids);
             self.layout_children(
                 tree,
                 root_id,
@@ -77,7 +85,8 @@ impl TreemapCache {
                 0,
                 max_depth,
                 show_free_space,
-                root_id,
+                root_seed,
+                stable_ids,
             );
         }
         self.key = Some(key);
@@ -113,6 +122,7 @@ impl TreemapCache {
         max_depth: u8,
         show_free_space: bool,
         top_seed: u32,
+        stable_ids: Option<&[u32]>,
     ) {
         let area_px = (bounds.width() as f64) * (bounds.height() as f64);
         if area_px < 90.0 || self.tiles.len() > 1200 {
@@ -188,6 +198,7 @@ impl TreemapCache {
             if is_virtual_node(child_id) {
                 self.tiles.push(TreemapTile {
                     node_id: child_id,
+                    stable_id: child_id,
                     rect,
                     depth,
                     is_dir: false,
@@ -199,7 +210,8 @@ impl TreemapCache {
 
             let node = &tree.nodes[child_id as usize];
             let is_dir = node.is_dir();
-            let seed = if depth == 0 { child_id } else { top_seed };
+            let stable = resolve_stable(child_id, stable_ids);
+            let seed = if depth == 0 { stable } else { top_seed };
 
             // Decide if this folder is large enough to preview nested children inside it
             let header_h = if depth == 0 { 20.0 } else { 16.0 };
@@ -227,6 +239,7 @@ impl TreemapCache {
             let tile_idx = self.tiles.len();
             self.tiles.push(TreemapTile {
                 node_id: child_id,
+                stable_id: stable,
                 rect,
                 depth,
                 is_dir,
@@ -245,6 +258,7 @@ impl TreemapCache {
                     max_depth,
                     false,
                     seed,
+                    stable_ids,
                 );
                 if self.tiles.len() > before {
                     self.tiles[tile_idx].has_rendered_children = true;
@@ -252,6 +266,16 @@ impl TreemapCache {
             }
         }
     }
+}
+
+#[inline]
+fn resolve_stable(node_id: u32, stable_ids: Option<&[u32]>) -> u32 {
+    if is_virtual_node(node_id) {
+        return node_id;
+    }
+    stable_ids
+        .and_then(|map| map.get(node_id as usize).copied())
+        .unwrap_or(node_id)
 }
 
 /// Core Squarified Treemap partitioning algorithm (guarantees low aspect ratios near 1:1).
@@ -372,7 +396,7 @@ mod tests {
 
         let canvas = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 600.0));
         let mut cache = TreemapCache::default();
-        cache.ensure_layout(&tree, 0, canvas, SizeMetric::Logical, 2, false, 1);
+        cache.ensure_layout(&tree, 0, canvas, SizeMetric::Logical, 2, false, 1, None);
 
         // Expect container FolderA + nested f1 & f2 + sibling f3
         assert_eq!(cache.tiles.len(), 4);

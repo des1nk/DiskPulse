@@ -4,6 +4,7 @@ pub mod remote;
 pub mod shell;
 pub mod win32_walk;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::model::{DiskTree, SizeMetric};
+use crate::model::{DiskTree, LiveSnapshot, SizeMetric};
 use live::LivePreview;
 use remote::{build_unc_path, ensure_remote_connection, sanitize_host, RemoteCredentials};
 
@@ -81,10 +82,35 @@ impl ScanProgress {
         *self.live_preview.lock() = Some(preview);
     }
 
-    /// Poll a lightweight sorted snapshot for live growing treemap tiles (throttled to ~6.5 Hz).
-    pub fn poll_live_snapshot(&self, metric: SizeMetric) -> Option<(Box<DiskTree>, u64)> {
+    pub fn detach_live_preview(&self) {
+        *self.live_preview.lock() = None;
+    }
+
+    /// Poll a focused sorted snapshot for live growing treemap tiles (throttled to ~6.5 Hz).
+    pub fn poll_live_snapshot(
+        &self,
+        focus_source_id: u32,
+        expanded_source_ids: &HashSet<u32>,
+        metric: SizeMetric,
+    ) -> Option<(LiveSnapshot, u64)> {
         let preview = self.live_preview.lock().clone()?;
-        preview.poll_snapshot(metric, Duration::from_millis(150))
+        preview.poll_snapshot(
+            focus_source_id,
+            expanded_source_ids,
+            metric,
+            Duration::from_millis(150),
+        )
+    }
+
+    /// Immediately pull a focused live snapshot (zero latency when clicking a folder during scan!).
+    pub fn take_live_snapshot_now(
+        &self,
+        focus_source_id: u32,
+        expanded_source_ids: &HashSet<u32>,
+        metric: SizeMetric,
+    ) -> Option<(LiveSnapshot, u64)> {
+        let preview = self.live_preview.lock().clone()?;
+        preview.take_snapshot_now(focus_source_id, expanded_source_ids, metric)
     }
 
     pub fn set_phase(&self, text: &str) {

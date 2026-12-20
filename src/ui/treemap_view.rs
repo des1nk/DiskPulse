@@ -39,6 +39,7 @@ pub struct TreemapViewParams<'a> {
     pub search_query: &'a str,
     pub show_free_space: bool,
     pub is_live_scanning: bool,
+    pub stable_ids: Option<&'a [u32]>,
 }
 
 /// Render the interactive, nested, cushion-shaded Squarified Treemap with smooth motion transitions.
@@ -68,6 +69,7 @@ pub fn show_treemap_canvas(
         params.max_depth,
         params.show_free_space,
         params.generation,
+        params.stable_ids,
     );
 
     // Check active zoom animation
@@ -83,9 +85,22 @@ pub fn show_treemap_canvas(
         None
     };
 
-    // Hit-test pointer
+    // Hit-test against actual visually rendered positions during live morphing!
+    let hit_tile_at = |pos: Pos2| {
+        if params.is_live_scanning && active_zoom.is_none() {
+            cache
+                .tiles
+                .iter()
+                .rev()
+                .find(|t| live_morph.visual_rect(t.stable_id, t.rect).contains(pos))
+                .copied()
+        } else {
+            cache.hit_test(pos).copied()
+        }
+    };
+
     let pointer_pos = response.hover_pos();
-    let hovered_tile = pointer_pos.and_then(|p| cache.hit_test(p)).copied();
+    let hovered_tile = pointer_pos.and_then(&hit_tile_at);
     let hovered_node_id = hovered_tile.map(|t| t.node_id);
 
     if response.hovered() {
@@ -94,22 +109,56 @@ pub fn show_treemap_canvas(
 
     // Effective highlight node (either direct pointer hover or synced hover from left tree!)
     let highlight_node = hovered_node_id.or(params.external_hover);
+    let highlight_stable = hovered_tile.map(|t| t.stable_id).or_else(|| {
+        params.external_hover.and_then(|id| {
+            cache
+                .tiles
+                .iter()
+                .find(|t| t.node_id == id)
+                .map(|t| t.stable_id)
+        })
+    });
     let highlight_rect = hovered_tile
-        .map(|t| t.rect)
-        .or_else(|| params.external_hover.and_then(|id| cache.find_rect(id)));
+        .map(|t| {
+            if params.is_live_scanning {
+                live_morph.visual_rect(t.stable_id, t.rect)
+            } else {
+                t.rect
+            }
+        })
+        .or_else(|| {
+            params.external_hover.and_then(|id| {
+                cache.tiles.iter().find(|t| t.node_id == id).map(|t| {
+                    if params.is_live_scanning {
+                        live_morph.visual_rect(t.stable_id, t.rect)
+                    } else {
+                        t.rect
+                    }
+                })
+            })
+        });
 
-    if hover_tracker.update(highlight_node, highlight_rect) {
+    if hover_tracker.update(highlight_stable, highlight_rect) {
         animating = true;
     }
 
     // Handle left click -> drill into folder or select file (works BOTH live during scan AND after!)
     if response.clicked() {
-        if let Some(tile) = hovered_tile {
+        let click_tile = response
+            .interact_pointer_pos()
+            .and_then(&hit_tile_at)
+            .or(hovered_tile);
+        if let Some(tile) = click_tile {
             if !is_virtual_node(tile.node_id) {
                 if tile.is_dir {
+                    let origin = if params.is_live_scanning {
+                        live_morph.visual_rect(tile.stable_id, tile.rect)
+                    } else {
+                        tile.rect
+                    };
                     actions.push(CanvasAction::DrillDown {
                         node_id: tile.node_id,
-                        origin_rect: Some(tile.rect),
+                        origin_rect: Some(origin),
                     });
                 } else {
                     actions.push(CanvasAction::Select(tile.node_id));
@@ -120,7 +169,11 @@ pub fn show_treemap_canvas(
 
     // Handle double click on file -> reveal in Explorer
     if response.double_clicked() {
-        if let Some(tile) = hovered_tile {
+        let click_tile = response
+            .interact_pointer_pos()
+            .and_then(&hit_tile_at)
+            .or(hovered_tile);
+        if let Some(tile) = click_tile {
             if !is_virtual_node(tile.node_id) && !tile.is_dir {
                 actions.push(CanvasAction::RevealInExplorer(tile.node_id));
             }
@@ -131,11 +184,13 @@ pub fn show_treemap_canvas(
     if response.secondary_clicked() {
         cache.context_target = response
             .interact_pointer_pos()
-            .and_then(|p| cache.hit_test(p))
+            .and_then(&hit_tile_at)
             .map(|t| t.node_id)
             .filter(|&id| !is_virtual_node(id));
     }
-    let context_target_id = cache.context_target;
+    let context_target_id = cache
+        .context_target
+        .filter(|&id| (id as usize) < params.tree.nodes.len());
     let tiles = &cache.tiles;
 
     response.context_menu(|ui| {
@@ -154,10 +209,15 @@ pub fn show_treemap_canvas(
     painter.rect_filled(canvas_rect, CornerRadius::same(8), params.tokens.bg_app);
 
     if tiles.is_empty() {
+        let empty_msg = if params.is_live_scanning {
+            "Сканирование этой папки ещё выполняется — содержимое появится в реальном времени..."
+        } else {
+            "Папка пуста или не содержит файлов с ненулевым размером"
+        };
         painter.text(
             canvas_rect.center(),
             Align2::CENTER_CENTER,
-            "Папка пуста или не содержит файлов с ненулевым размером",
+            empty_msg,
             FontId::proportional(14.0),
             params.tokens.text_muted,
         );
@@ -184,7 +244,7 @@ pub fn show_treemap_canvas(
         let screen_rect = if let Some(ref z) = active_zoom {
             z.transform_rect(tile.rect, canvas_rect)
         } else if params.is_live_scanning {
-            let (morphed, moving) = live_morph.step_tile(tile.node_id, tile.rect, morph_dt);
+            let (morphed, moving) = live_morph.step_tile(tile.stable_id, tile.rect, morph_dt);
             if moving {
                 animating = true;
             }
@@ -464,6 +524,7 @@ pub fn show_treemap_canvas(
                 params.current_root,
                 tile.node_id,
                 params.metric,
+                params.is_live_scanning,
                 params.tokens,
             );
         }
@@ -482,10 +543,23 @@ pub fn paint_rich_tooltip(
     current_root: u32,
     node_id: u32,
     metric: SizeMetric,
+    is_live_scanning: bool,
     tokens: &ThemeTokens,
 ) {
     if is_virtual_node(node_id) {
-        paint_virtual_tooltip(ui, bounds, pointer, tree, node_id, metric, tokens);
+        paint_virtual_tooltip(
+            ui,
+            bounds,
+            pointer,
+            tree,
+            node_id,
+            metric,
+            is_live_scanning,
+            tokens,
+        );
+        return;
+    }
+    if (node_id as usize) >= tree.nodes.len() || (current_root as usize) >= tree.nodes.len() {
         return;
     }
 
@@ -639,6 +713,9 @@ pub fn show_node_context_menu(
     is_live_scanning: bool,
     actions: &mut Vec<CanvasAction>,
 ) {
+    if (node_id as usize) >= tree.nodes.len() {
+        return;
+    }
     let node = &tree.nodes[node_id as usize];
     let name = tree.node_name(node_id);
     ui.label(
@@ -839,6 +916,7 @@ fn paint_virtual_tile(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_virtual_tooltip(
     ui: &egui::Ui,
     bounds: Rect,
@@ -846,6 +924,7 @@ fn paint_virtual_tooltip(
     tree: &DiskTree,
     node_id: u32,
     metric: SizeMetric,
+    is_live_scanning: bool,
     tokens: &ThemeTokens,
 ) {
     let (free_b, unaccounted_b) = tree.virtual_volume_blocks(metric);
@@ -854,7 +933,7 @@ fn paint_virtual_tooltip(
     let bytes = if is_free { free_b } else { unaccounted_b };
     let pct = (bytes as f64 / vol_total as f64) * 100.0;
 
-    let card_w = 330.0f32.min(bounds.width() - 24.0);
+    let card_w = 340.0f32.min(bounds.width() - 24.0);
     let card_h = if is_free { 92.0 } else { 114.0 };
     let mut x = pointer.x + 16.0;
     let mut y = pointer.y + 18.0;
@@ -886,10 +965,17 @@ fn paint_virtual_tooltip(
     let pad = 11.0;
     let dot_col = if is_free { tokens.success } else { tokens.warning };
     painter.circle_filled(Pos2::new(card_rect.min.x + pad + 4.0, card_rect.min.y + pad + 7.0), 4.5, dot_col);
+    let title = if is_free {
+        "Свободное место на томе"
+    } else if is_live_scanning {
+        "Сканируется (оставшийся объём)"
+    } else {
+        "Система / Недоступно"
+    };
     painter.text(
         Pos2::new(card_rect.min.x + pad + 15.0, card_rect.min.y + pad + 7.0),
         Align2::LEFT_CENTER,
-        if is_free { "Свободное место на томе" } else { "Система / Недоступно" },
+        title,
         FontId::proportional(13.0),
         tokens.text_primary,
     );
@@ -923,6 +1009,21 @@ fn paint_virtual_tooltip(
             format!("Занято на диске: {} ({:.1}%)", format_bytes(used), (used as f64 / vol_total as f64) * 100.0),
             FontId::proportional(11.0),
             tokens.text_secondary,
+        );
+    } else if is_live_scanning {
+        painter.text(
+            Pos2::new(card_rect.min.x + pad, div_y + 35.0),
+            Align2::LEFT_CENTER,
+            "Область ещё обходится сканером — размер уменьшается в live-режиме.",
+            FontId::proportional(10.6),
+            tokens.text_secondary,
+        );
+        painter.text(
+            Pos2::new(card_rect.min.x + pad, div_y + 52.0),
+            Align2::LEFT_CENTER,
+            "Кликайте по уже найденным папкам, чтобы сразу смотреть их содержимое.",
+            FontId::proportional(10.6),
+            tokens.accent,
         );
     } else {
         painter.text(
