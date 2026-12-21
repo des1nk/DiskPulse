@@ -133,7 +133,7 @@ pub fn show_category_strip(
                 }
                 if active_category.is_some()
                     && ui
-                        .small_button(egui::RichText::new("✕ Сбросить").color(tokens.accent))
+                        .small_button(egui::RichText::new("× Сбросить").color(tokens.accent))
                         .clicked()
                 {
                     *active_category = None;
@@ -156,8 +156,8 @@ pub fn show_top_files_view(
     let q = search_query.trim().to_ascii_lowercase();
 
     let total_w = ui.available_width();
-    let left_w = (total_w * 0.64).max(320.0);
-    let right_w = (total_w - left_w - 14.0).max(200.0);
+    let left_w = (total_w * 0.62).clamp(220.0, (total_w - 190.0).max(220.0));
+    let right_w = (total_w - left_w - 12.0).max(160.0);
     let avail_h = ui.available_height();
 
     ui.horizontal_top(|ui| {
@@ -267,12 +267,17 @@ pub fn show_top_files_view(
                             );
                             p.rect_filled(bar, CornerRadius::same(1), col);
 
+                            let sub_col = if is_sel {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_muted
+                            };
                             p.text(
                                 Pos2::new(rect.min.x + 10.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
                                 format!("#{rank}"),
                                 egui::FontId::monospace(10.5),
-                                tokens.text_muted,
+                                sub_col,
                             );
                             p.circle_filled(Pos2::new(rect.min.x + 42.0, rect.center().y), 4.0, col);
 
@@ -289,7 +294,7 @@ pub fn show_top_files_view(
                                 egui::Align2::LEFT_CENTER,
                                 elide_text(&full_path, max_text_w, 9.8),
                                 egui::FontId::monospace(9.8),
-                                tokens.text_muted,
+                                sub_col,
                             );
                             p.text(
                                 Pos2::new(rect.max.x - 10.0, rect.center().y),
@@ -394,10 +399,11 @@ pub fn show_top_files_view(
                                 with_alpha(col, 38),
                             );
                             p.circle_filled(Pos2::new(rect.min.x + 10.0, rect.center().y), 3.5, col);
+                            let max_ext_w = (rect.width() - 166.0).max(44.0);
                             p.text(
                                 Pos2::new(rect.min.x + 20.0, rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                &stat.ext,
+                                elide_text(&stat.ext, max_ext_w, 11.5),
                                 egui::FontId::monospace(11.5),
                                 tokens.text_primary,
                             );

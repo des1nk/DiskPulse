@@ -11,9 +11,22 @@ pub const VIRTUAL_FREE: u32 = u32::MAX - 1;
 /// Synthetic virtual tile ID for unaccounted/inaccessible volume space (VSS, protected folders, NTFS overhead).
 pub const VIRTUAL_UNACCOUNTED: u32 = u32::MAX - 2;
 
+/// Synthetic tile ID representing a collapsed group of tiny low-area sibling items on the Treemap.
+pub const VIRTUAL_COLLAPSED: u32 = u32::MAX - 3;
+
 #[inline]
 pub fn is_virtual_node(id: u32) -> bool {
     id == VIRTUAL_FREE || id == VIRTUAL_UNACCOUNTED
+}
+
+#[inline]
+pub fn is_collapsed_node(id: u32) -> bool {
+    id == VIRTUAL_COLLAPSED
+}
+
+#[inline]
+pub fn is_synthetic_node(id: u32) -> bool {
+    id == VIRTUAL_FREE || id == VIRTUAL_UNACCOUNTED || id == VIRTUAL_COLLAPSED
 }
 
 /// Which size metric to visualize and sort by.
@@ -183,6 +196,7 @@ pub const FLAG_IS_DIR: u8 = 1 << 0;
 pub const FLAG_SYSTEM_META: u8 = 1 << 1;
 pub const FLAG_ACCESS_DENIED: u8 = 1 << 2;
 pub const FLAG_SKIPPED_FAST: u8 = 1 << 3;
+pub const FLAG_DELETED: u8 = 1 << 4;
 
 /// Ultra-compact 48-byte flat-arena node.
 /// 1,000,000 files occupy only ~48 MB of node storage plus ~18-24 MB of contiguous filename bytes!
@@ -225,6 +239,11 @@ impl Node {
     #[inline]
     pub fn is_skipped_fast(&self) -> bool {
         (self.flags & FLAG_SKIPPED_FAST) != 0
+    }
+
+    #[inline]
+    pub fn is_deleted(&self) -> bool {
+        (self.flags & FLAG_DELETED) != 0
     }
 
     #[inline]
@@ -648,6 +667,73 @@ impl DiskTree {
         }
     }
 
+    /// Unlink and zero out a deleted node and all of its descendants, then recompute global analytics
+    /// (`category_stats`, `largest_files`, `ext_stats`) so every view stays 100% consistent.
+    pub fn mark_subtree_deleted(&mut self, root_id: u32) {
+        if root_id == 0 || (root_id as usize) >= self.nodes.len() {
+            return;
+        }
+        let parent_id = self.nodes[root_id as usize].parent;
+        let del_size = self.nodes[root_id as usize].size;
+        let del_alloc = self.nodes[root_id as usize].allocated;
+        let del_files = self.nodes[root_id as usize].file_count;
+        let del_dirs = self.nodes[root_id as usize].dir_count
+            + if self.nodes[root_id as usize].is_dir() { 1 } else { 0 };
+
+        // 1. Unlink `root_id` from parent's child linked list so it disappears cleanly from all views
+        if parent_id != NONE && (parent_id as usize) < self.nodes.len() {
+            let mut prev = NONE;
+            let mut cur = self.nodes[parent_id as usize].first_child;
+            while cur != NONE {
+                let next = self.nodes[cur as usize].next_sibling;
+                if cur == root_id {
+                    if prev == NONE {
+                        self.nodes[parent_id as usize].first_child = next;
+                    } else {
+                        self.nodes[prev as usize].next_sibling = next;
+                    }
+                    self.nodes[root_id as usize].next_sibling = NONE;
+                    break;
+                }
+                prev = cur;
+                cur = next;
+            }
+        }
+
+        // 2. Mark entire deleted subtree `FLAG_DELETED` and zero sizes/counts
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            let mut ch = self.nodes[id as usize].first_child;
+            while ch != NONE {
+                let next = self.nodes[ch as usize].next_sibling;
+                stack.push(ch);
+                ch = next;
+            }
+            let n = &mut self.nodes[id as usize];
+            n.flags |= FLAG_DELETED;
+            n.size = 0;
+            n.allocated = 0;
+            n.file_count = 0;
+            n.dir_count = 0;
+            n.first_child = NONE;
+        }
+
+        // 3. Propagate size/count delta up ancestor chain
+        let mut cur = parent_id;
+        let mut guard = 0;
+        while cur != NONE && guard < 256 {
+            let p = &mut self.nodes[cur as usize];
+            p.size = p.size.saturating_sub(del_size);
+            p.allocated = p.allocated.saturating_sub(del_alloc);
+            p.file_count = p.file_count.saturating_sub(del_files);
+            p.dir_count = p.dir_count.saturating_sub(del_dirs);
+            cur = p.parent;
+            guard += 1;
+        }
+
+        self.compute_analytics();
+    }
+
     fn compute_analytics(&mut self) {
         let ext_len = self.extensions.len();
         let mut ext_sizes = vec![0u64; ext_len];
@@ -662,7 +748,7 @@ impl DiskTree {
         let mut min_top_size: u64 = 0;
 
         for (i, node) in self.nodes.iter().enumerate() {
-            if node.is_dir() {
+            if node.is_dir() || node.is_deleted() {
                 continue;
             }
             let eid = node.ext_id as usize;
@@ -1204,5 +1290,124 @@ mod tests {
         assert!(detect_is_volume_root(r"\\PC-01\C$"));
         assert!(!detect_is_volume_root(r"\\PC-01\C$\Users"));
         assert!(!detect_is_volume_root(r"\\FILESRV\SharedDocs"));
+    }
+
+    #[test]
+    fn delete_subtree_recomputes_all_analytics_and_totals_accurately() {
+        let mut tree = DiskTree::new(r"\\PC-01\C$".to_owned(), 64);
+        let d_users = tree.add_child(0, "Users", 0, 0, FLAG_IS_DIR);
+        let d_old = tree.add_child(d_users, "OldBackups", 0, 0, FLAG_IS_DIR);
+        let f_iso = tree.add_child(d_old, "win11.iso", 5_000_000_000, 5_000_000_000, 0);
+        let _f_zip = tree.add_child(d_old, "archive.zip", 1_000_000_000, 1_000_000_000, 0);
+        let f_keep = tree.add_child(d_users, "notes.pdf", 200_000_000, 200_000_000, 0);
+        tree.finalize(SizeMetric::Logical);
+
+        assert_eq!(tree.nodes[0].size, 6_200_000_000);
+        assert_eq!(tree.largest_files[0], f_iso);
+        assert_eq!(tree.category_stats[FileCategory::DiskImage as usize].size, 5_000_000_000);
+
+        // Delete entire OldBackups folder -> ALL analytics & totals must update to 0-error exact values!
+        tree.mark_subtree_deleted(d_old);
+        assert_eq!(tree.nodes[0].size, 200_000_000);
+        assert_eq!(tree.nodes[d_users as usize].size, 200_000_000);
+        assert_eq!(tree.nodes[0].file_count, 1);
+        assert_eq!(tree.nodes[0].dir_count, 1);
+        assert_eq!(tree.category_stats[FileCategory::DiskImage as usize].size, 0);
+        assert_eq!(tree.category_stats[FileCategory::Archive as usize].size, 0);
+        assert_eq!(tree.category_stats[FileCategory::Document as usize].size, 200_000_000);
+        assert_eq!(tree.largest_files.first().copied(), Some(f_keep));
+        assert!(tree.ext_stats.iter().all(|e| e.ext != ".iso" && e.ext != ".zip"));
+        assert!(tree.children(d_users).all(|cid| cid != d_old));
+        assert!(tree.search_in_subtree(0, "*.iso", SizeMetric::Logical, 10).is_empty());
+    }
+
+    #[test]
+    fn perf_and_math_audit_200k_nodes_pipeline() {
+        use std::time::Instant;
+        use eframe::egui::{Pos2, Rect};
+        use crate::model::export_html_report;
+        use crate::viz::TreemapCache;
+
+        let t0 = Instant::now();
+        let mut tree = DiskTree::new(r"C:\".to_owned(), 210_000);
+        tree.engine_name = "PerfAudit".to_owned();
+        tree.volume_total_bytes = Some(512_000_000_000);
+        tree.volume_free_bytes = Some(180_000_000_000);
+
+        let d_win = tree.add_child(0, "Windows", 0, 0, FLAG_IS_DIR);
+        let d_sxs = tree.add_child(d_win, "WinSxS", 0, 0, FLAG_IS_DIR);
+        let d_users = tree.add_child(0, "Users", 0, 0, FLAG_IS_DIR);
+        let d_ivan = tree.add_child(d_users, "Ivan", 0, 0, FLAG_IS_DIR);
+        let d_dl = tree.add_child(d_ivan, "Downloads", 0, 0, FLAG_IS_DIR);
+        let d_vms = tree.add_child(d_ivan, "VirtualMachines", 0, 0, FLAG_IS_DIR);
+
+        let mut expected_bytes: u64 = 0;
+        // 5 huge VMs/ISOs
+        for i in 0..5u64 {
+            let sz = 12_000_000_000 + i * 2_000_000_000;
+            tree.add_child(d_vms, &format!("server_vm_{i}.vhdx"), sz, sz, 0);
+            expected_bytes += sz;
+        }
+        // 1,000 medium downloads
+        for i in 0..1_000u64 {
+            let sz = 15_000_000 + (i % 50) * 500_000;
+            tree.add_child(d_dl, &format!("installer_{i:04}.zip"), sz, sz, 0);
+            expected_bytes += sz;
+        }
+        // 200,000 tiny micro-files across 500 WinSxS subdirs (stress test!)
+        for dir_i in 0..500u32 {
+            let sub = tree.add_child(d_sxs, &format!("amd64_pkg_{dir_i:04}"), 0, 0, FLAG_IS_DIR);
+            for f_i in 0..400u32 {
+                let sz = 16_384 + ((dir_i as u64 + f_i as u64) % 8) * 4096;
+                tree.add_child(sub, &format!("mod_{f_i:03}.dll"), sz, sz, 0);
+                expected_bytes += sz;
+            }
+        }
+        let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t_fin = Instant::now();
+        tree.finalize(SizeMetric::Logical);
+        let fin_ms = t_fin.elapsed().as_secs_f64() * 1000.0;
+
+        // Exact math verification across 201,005 files!
+        assert_eq!(tree.nodes[0].size, expected_bytes, "exact root byte sum");
+        assert_eq!(tree.nodes[0].file_count, 201_005);
+        let cat_sum: u64 = tree.category_stats.iter().map(|c| c.size).sum();
+        assert_eq!(cat_sum, expected_bytes, "category_stats must sum to exact root bytes");
+        let ext_sum: u64 = tree.ext_stats.iter().map(|e| e.size).sum();
+        assert_eq!(ext_sum, expected_bytes, "ext_stats must sum to exact root bytes");
+
+        // Live snapshot timing & deep drilldown check
+        let t_snap = Instant::now();
+        let empty = HashSet::new();
+        let snap = tree.build_live_snapshot(d_dl, &empty, SizeMetric::Logical, 0.5, "Win32");
+        let snap_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(snap.tree.node_name(snap.focus_snap_id), "Downloads");
+
+        // Treemap cold layout at 3440x1440 (21:9 ultrawide!)
+        let t_tm = Instant::now();
+        let mut cache = TreemapCache::default();
+        let canvas = Rect::from_min_size(Pos2::ZERO, eframe::egui::Vec2::new(3100.0, 1320.0));
+        cache.ensure_layout(&tree, 0, canvas, SizeMetric::Logical, 2, true, 1, None);
+        let tm_ms = t_tm.elapsed().as_secs_f64() * 1000.0;
+        assert!(cache.tiles.len() <= 300, "treemap noise collapsing kept tile count crisp: {}", cache.tiles.len());
+
+        // Interactive HTML report generation speed & compactness
+        let t_html = Instant::now();
+        let html = export_html_report(&tree, 0, SizeMetric::Logical, true);
+        let html_ms = t_html.elapsed().as_secs_f64() * 1000.0;
+        assert!(html.len() < 400_000, "HTML report should stay compact (<400KB), got {}B", html.len());
+
+        let bytes_per_node = tree.memory_usage_bytes() as f64 / tree.nodes.len() as f64;
+        assert!(bytes_per_node < 85.0, "memory per node unexpectedly high: {bytes_per_node:.1} B");
+
+        eprintln!(
+            "[PERF 201K files] build={build_ms:.1}ms | finalize={fin_ms:.1}ms | live_snap={snap_ms:.2}ms | treemap_21_9={tm_ms:.2}ms ({} tiles, {} collapsed) | html={html_ms:.2}ms ({:.1} KB) | RAM={:.1} B/node ({:.1} MB)",
+            cache.tiles.len(),
+            cache.collapsed_groups.len(),
+            html.len() as f64 / 1024.0,
+            bytes_per_node,
+            tree.memory_usage_bytes() as f64 / (1024.0 * 1024.0),
+        );
     }
 }

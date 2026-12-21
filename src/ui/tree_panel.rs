@@ -257,7 +257,7 @@ pub fn show_tree_panel(
 
                 // Right-aligned size + percentage
                 let size_str = if node.is_skipped_fast() {
-                    "⚡ кэш".to_owned()
+                    "[кэш]".to_owned()
                 } else {
                     format_bytes_short(sz)
                 };

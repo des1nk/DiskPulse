@@ -3,17 +3,16 @@ use eframe::egui::{self, CornerRadius, FontData, FontDefinitions, FontFamily, St
 use crate::viz::{ThemeMode, ThemeTokens};
 
 /// Load crisp Windows system fonts (`Segoe UI` for full Cyrillic UI + `Cascadia Mono`/`Consolas` for monospace).
+/// Resolves `%WINDIR%\Fonts` dynamically so systems installed on non-`C:` drives also load crisp native fonts.
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let fonts_dir = format!(r"{}\Fonts", windir.trim_end_matches('\\'));
 
-    let proportional_candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\tahoma.ttf",
-    ];
-    for path in proportional_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+    let proportional_candidates = ["segoeui.ttf", "SegUIVar.ttf", "arial.ttf", "tahoma.ttf"];
+    for file in proportional_candidates {
+        let path = format!(r"{fonts_dir}\{file}");
+        if let Ok(bytes) = std::fs::read(&path) {
             fonts
                 .font_data
                 .insert("win_ui".to_owned(), FontData::from_owned(bytes).into());
@@ -26,8 +25,8 @@ pub fn configure_fonts(ctx: &egui::Context) {
         }
     }
 
-    // Add Windows Segoe UI Symbol as secondary fallback so all UI icons/arrows render crisply without missing-glyph boxes!
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+    // Secondary symbol fallback so any technical glyphs in paths/filenames render cleanly without tofu boxes
+    if let Ok(bytes) = std::fs::read(format!(r"{fonts_dir}\seguisym.ttf")) {
         fonts
             .font_data
             .insert("win_sym".to_owned(), FontData::from_owned(bytes).into());
@@ -36,13 +35,10 @@ pub fn configure_fonts(ctx: &egui::Context) {
         fam.insert(insert_pos, "win_sym".to_owned());
     }
 
-    let mono_candidates = [
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-        r"C:\Windows\Fonts\lucon.ttf",
-    ];
-    for path in mono_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
+    let mono_candidates = ["CascadiaMono.ttf", "consola.ttf", "lucon.ttf"];
+    for file in mono_candidates {
+        let path = format!(r"{fonts_dir}\{file}");
+        if let Ok(bytes) = std::fs::read(&path) {
             fonts
                 .font_data
                 .insert("win_mono".to_owned(), FontData::from_owned(bytes).into());
@@ -96,7 +92,9 @@ pub fn apply_theme(ctx: &egui::Context, tokens: &ThemeTokens) {
     visuals.widgets.active.bg_fill = tokens.accent;
     visuals.widgets.active.weak_bg_fill = tokens.accent;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, tokens.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, egui::Color32::WHITE);
+    // Note: egui `RichText::strong()` uses `widgets.active.fg_stroke.color`! Keep it `text_primary`
+    // so `.strong()` headings stay high-contrast in BOTH Dark and Light themes!
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, tokens.text_primary);
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
     style.visuals = visuals;

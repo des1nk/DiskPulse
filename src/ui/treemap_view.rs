@@ -4,12 +4,14 @@ use eframe::egui::{
 };
 
 use crate::model::{
-    format_bytes, format_bytes_short, format_count, is_virtual_node, DiskTree, FileCategory,
-    SizeMetric, VIRTUAL_FREE,
+    format_bytes, format_bytes_short, format_count, is_collapsed_node, is_synthetic_node,
+    is_virtual_node, DiskTree, FileCategory, SizeMetric, NONE, VIRTUAL_COLLAPSED, VIRTUAL_FREE,
 };
+use crate::scanner::shell::is_remote_path;
+use crate::ui::widgets::{draw_vector_icon, VectorIcon};
 use crate::viz::{
-    category_color, darken, lighten, palette::folder_container_color, with_alpha, HoverTracker,
-    LiveTileMorph, ThemeMode, ThemeTokens, TreemapCache, ZoomTransition,
+    category_color, darken, lighten, palette::folder_container_color, with_alpha, CollapsedGroup,
+    HoverTracker, LiveTileMorph, ThemeMode, ThemeTokens, TreemapCache, ZoomTransition,
 };
 
 /// User actions triggered by interacting with the Treemap, Sunburst, Tree, or Top Files views.
@@ -160,14 +162,30 @@ pub fn show_treemap_canvas(
         animating = true;
     }
 
-    // Handle left click -> drill into folder or select file (works BOTH live during scan AND after!)
+    // Handle left click -> drill into folder, select file, or open collapsed group's parent folder!
     if response.clicked() {
         let click_tile = response
             .interact_pointer_pos()
             .and_then(&hit_tile_at)
             .or(hovered_tile);
         if let Some(tile) = click_tile {
-            if !is_virtual_node(tile.node_id) {
+            if is_collapsed_node(tile.node_id) {
+                if let Some(grp) = cache.collapsed_info(&tile).copied() {
+                    if grp.parent_id != params.current_root
+                        && (grp.parent_id as usize) < params.tree.nodes.len()
+                    {
+                        let parent_rect = cache.find_rect(grp.parent_id);
+                        actions.push(CanvasAction::DrillDown {
+                            node_id: grp.parent_id,
+                            origin_rect: parent_rect,
+                        });
+                    } else if grp.first_hidden_node != NONE
+                        && (grp.first_hidden_node as usize) < params.tree.nodes.len()
+                    {
+                        actions.push(CanvasAction::Select(grp.first_hidden_node));
+                    }
+                }
+            } else if !is_virtual_node(tile.node_id) {
                 if tile.is_dir {
                     let origin = if params.is_live_scanning {
                         live_morph.visual_rect(tile.stable_id, tile.rect)
@@ -192,7 +210,7 @@ pub fn show_treemap_canvas(
             .and_then(&hit_tile_at)
             .or(hovered_tile);
         if let Some(tile) = click_tile {
-            if !is_virtual_node(tile.node_id) && !tile.is_dir {
+            if !is_synthetic_node(tile.node_id) && !tile.is_dir {
                 actions.push(CanvasAction::RevealInExplorer(tile.node_id));
             }
         }
@@ -220,9 +238,18 @@ pub fn show_treemap_canvas(
                 })
                 .copied()
         });
-        let target = hit
-            .map(|t| t.node_id)
-            .filter(|&id| !is_virtual_node(id) && (id as usize) < params.tree.nodes.len());
+        let target = hit.and_then(|t| {
+            if is_collapsed_node(t.node_id) {
+                cache
+                    .collapsed_info(&t)
+                    .map(|g| g.parent_id)
+                    .filter(|&pid| pid != params.current_root && (pid as usize) < params.tree.nodes.len())
+            } else if !is_virtual_node(t.node_id) && (t.node_id as usize) < params.tree.nodes.len() {
+                Some(t.node_id)
+            } else {
+                None
+            }
+        });
         if target.is_some() || params.current_root != 0 {
             actions.push(CanvasAction::OpenContextMenu {
                 node_id: target,
@@ -301,6 +328,26 @@ pub fn show_treemap_canvas(
                 zoom_alpha,
                 params.tokens,
             );
+            continue;
+        }
+
+        // Render collapsed visual-noise tile (`+ N мелких объектов`) cleanly!
+        if is_collapsed_node(tile.node_id) {
+            if let Some(grp) = cache.collapsed_info(tile) {
+                let is_hov = hovered_tile
+                    .map(|h| h.node_id == VIRTUAL_COLLAPSED && h.collapsed_idx == tile.collapsed_idx)
+                    .unwrap_or(false);
+                paint_collapsed_tile(
+                    &painter,
+                    screen_rect,
+                    grp,
+                    tile.depth,
+                    is_hov,
+                    has_filter,
+                    zoom_alpha,
+                    params.tokens,
+                );
+            }
             continue;
         }
 
@@ -459,7 +506,8 @@ pub fn show_treemap_canvas(
                 Color32::from_rgb(24, 32, 48)
             };
 
-            painter.text(
+            let hdr_painter = painter.with_clip_rect(header_rect);
+            hdr_painter.text(
                 Pos2::new(header_rect.min.x + 5.0, header_rect.center().y),
                 Align2::LEFT_CENTER,
                 clipped,
@@ -467,7 +515,7 @@ pub fn show_treemap_canvas(
                 header_text_col,
             );
             if show_size {
-                painter.text(
+                hdr_painter.text(
                     Pos2::new(header_rect.max.x - 5.0, header_rect.center().y),
                     Align2::RIGHT_CENTER,
                     size_label,
@@ -478,7 +526,7 @@ pub fn show_treemap_canvas(
         } else if screen_rect.width() >= if active_zoom.is_some() { 64.0 } else { 44.0 }
             && screen_rect.height() >= 22.0
         {
-            // Leaf tile label (name + optional size below)
+            // Leaf tile label (strictly clipped to tile rect so wide Cyrillic glyphs NEVER bleed out!)
             let font_sz = if screen_rect.width() >= 120.0 && screen_rect.height() >= 48.0 {
                 12.5
             } else if screen_rect.width() >= 70.0 && screen_rect.height() >= 30.0 {
@@ -489,18 +537,19 @@ pub fn show_treemap_canvas(
             let prefix = if tile.is_dir { "› " } else { "" };
             let full_label = format!("{prefix}{name}");
             let clipped = elide_text(&full_label, screen_rect.width() - 10.0, font_sz);
+            let tile_painter = painter.with_clip_rect(screen_rect.shrink(1.5));
 
             if screen_rect.height() >= 42.0 {
                 let sz_str = format_bytes_short(size_bytes);
                 let center = screen_rect.center();
-                painter.text(
+                tile_painter.text(
                     Pos2::new(center.x, center.y - font_sz * 0.58),
                     Align2::CENTER_CENTER,
                     clipped,
                     FontId::proportional(font_sz),
                     text_col,
                 );
-                painter.text(
+                tile_painter.text(
                     Pos2::new(center.x, center.y + font_sz * 0.68),
                     Align2::CENTER_CENTER,
                     sz_str,
@@ -508,7 +557,7 @@ pub fn show_treemap_canvas(
                     with_alpha(text_col, 205),
                 );
             } else {
-                painter.text(
+                tile_painter.text(
                     screen_rect.center(),
                     Align2::CENTER_CENTER,
                     clipped,
@@ -546,17 +595,32 @@ pub fn show_treemap_canvas(
     if !params.suppress_tooltip {
         if let (Some(tile), Some(ptr)) = (hovered_tile, pointer_pos) {
             if active_zoom.is_none() {
-                paint_rich_tooltip(
-                    ui,
-                    canvas_rect,
-                    ptr,
-                    params.tree,
-                    params.current_root,
-                    tile.node_id,
-                    params.metric,
-                    params.is_live_scanning,
-                    params.tokens,
-                );
+                if is_collapsed_node(tile.node_id) {
+                    if let Some(grp) = cache.collapsed_info(&tile) {
+                        paint_collapsed_tooltip(
+                            ui,
+                            canvas_rect,
+                            ptr,
+                            params.tree,
+                            params.current_root,
+                            grp,
+                            params.metric,
+                            params.tokens,
+                        );
+                    }
+                } else {
+                    paint_rich_tooltip(
+                        ui,
+                        canvas_rect,
+                        ptr,
+                        params.tree,
+                        params.current_root,
+                        tile.node_id,
+                        params.metric,
+                        params.is_live_scanning,
+                        params.tokens,
+                    );
+                }
             }
         }
     }
@@ -711,7 +775,7 @@ pub fn paint_rich_tooltip(
             painter.text(
                 Pos2::new(card_rect.min.x + pad, div_y + 50.0),
                 Align2::LEFT_CENTER,
-                "⚡ Пропущено в режиме «Быстрый обзор»",
+                "Пропущено в режиме «Быстрый обзор»",
                 FontId::proportional(11.0),
                 tokens.accent,
             );
@@ -858,13 +922,31 @@ pub fn show_custom_context_menu(
                             paint_menu_divider(ui, inner_w, tokens);
 
                             if menu.allow_jump_to_map
-                                && menu_row_button(ui, inner_w, ROW_H, "⊞  Показать на карте плиток", tokens.accent, tokens)
+                                && menu_row_button(
+                                    ui,
+                                    inner_w,
+                                    ROW_H,
+                                    VectorIcon::Treemap,
+                                    "Показать на карте плиток",
+                                    tokens.accent,
+                                    tokens.accent,
+                                    tokens,
+                                )
                             {
                                 actions.push(CanvasAction::JumpToMap(nid));
                                 close = true;
                             }
                             if node.is_dir()
-                                && menu_row_button(ui, inner_w, ROW_H, "🔍  Детализировать папку", tokens.text_primary, tokens)
+                                && menu_row_button(
+                                    ui,
+                                    inner_w,
+                                    ROW_H,
+                                    VectorIcon::Search,
+                                    "Детализировать папку",
+                                    tokens.text_secondary,
+                                    tokens.text_primary,
+                                    tokens,
+                                )
                             {
                                 actions.push(CanvasAction::DrillDown {
                                     node_id: nid,
@@ -872,29 +954,73 @@ pub fn show_custom_context_menu(
                                 });
                                 close = true;
                             }
-                            if menu_row_button(ui, inner_w, ROW_H, "📂  Показать в Проводнике", tokens.text_primary, tokens) {
+                            if menu_row_button(
+                                ui,
+                                inner_w,
+                                ROW_H,
+                                VectorIcon::FolderOpen,
+                                "Показать в Проводнике",
+                                tokens.text_secondary,
+                                tokens.text_primary,
+                                tokens,
+                            ) {
                                 actions.push(CanvasAction::RevealInExplorer(nid));
                                 close = true;
                             }
-                            if menu_row_button(ui, inner_w, ROW_H, "💻  Открыть в терминале", tokens.text_primary, tokens) {
+                            if menu_row_button(
+                                ui,
+                                inner_w,
+                                ROW_H,
+                                VectorIcon::Terminal,
+                                "Открыть в терминале",
+                                tokens.text_secondary,
+                                tokens.text_primary,
+                                tokens,
+                            ) {
                                 actions.push(CanvasAction::OpenTerminal(nid));
                                 close = true;
                             }
-                            if menu_row_button(ui, inner_w, ROW_H, "📋  Копировать путь", tokens.text_primary, tokens) {
+                            if menu_row_button(
+                                ui,
+                                inner_w,
+                                ROW_H,
+                                VectorIcon::Copy,
+                                "Копировать путь",
+                                tokens.text_secondary,
+                                tokens.text_primary,
+                                tokens,
+                            ) {
                                 actions.push(CanvasAction::CopyPath(nid));
                                 close = true;
                             }
-                            if menu_row_button(ui, inner_w, ROW_H, "ℹ  Свойства Windows", tokens.text_primary, tokens) {
+                            if menu_row_button(
+                                ui,
+                                inner_w,
+                                ROW_H,
+                                VectorIcon::Info,
+                                "Свойства Windows",
+                                tokens.text_secondary,
+                                tokens.text_primary,
+                                tokens,
+                            ) {
                                 actions.push(CanvasAction::ShowProperties(nid));
                                 close = true;
                             }
                             if !is_live_scanning && !node.is_system_meta() && nid != 0 {
                                 paint_menu_divider(ui, inner_w, tokens);
+                                let remote = is_remote_path(&tree.full_path(nid));
+                                let (del_icon, del_label) = if remote {
+                                    (VectorIcon::Warning, "Удалить навсегда (SMB)")
+                                } else {
+                                    (VectorIcon::Trash, "Переместить в корзину")
+                                };
                                 if menu_row_button(
                                     ui,
                                     inner_w,
                                     ROW_H,
-                                    "🗑  Переместить в корзину",
+                                    del_icon,
+                                    del_label,
+                                    tokens.danger,
                                     tokens.danger,
                                     tokens,
                                 ) {
@@ -907,7 +1033,9 @@ pub fn show_custom_context_menu(
                                 ui,
                                 inner_w,
                                 ROW_H,
-                                "⬆  Подняться на уровень выше",
+                                VectorIcon::Up,
+                                "Подняться на уровень выше",
+                                tokens.text_secondary,
                                 tokens.text_primary,
                                 tokens,
                             )
@@ -951,23 +1079,37 @@ fn paint_menu_divider(ui: &mut egui::Ui, width: f32, tokens: &ThemeTokens) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn menu_row_button(
     ui: &mut egui::Ui,
     width: f32,
     height: f32,
+    icon: VectorIcon,
     label: &str,
+    icon_color: Color32,
     text_color: Color32,
     tokens: &ThemeTokens,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let painter = ui.painter_at(rect);
-    if resp.hovered() {
+    let bg = if resp.hovered() {
         painter.rect_filled(rect, CornerRadius::same(5), tokens.bg_hover);
-    }
+        tokens.bg_hover
+    } else {
+        tokens.bg_card
+    };
+    draw_vector_icon(
+        &painter,
+        Pos2::new(rect.min.x + 15.0, rect.center().y),
+        icon,
+        icon_color,
+        bg,
+        0.92,
+    );
     painter.text(
-        Pos2::new(rect.min.x + 10.0, rect.center().y),
+        Pos2::new(rect.min.x + 31.0, rect.center().y),
         Align2::LEFT_CENTER,
-        elide_text(label, width - 18.0, 12.2),
+        elide_text(label, width - 38.0, 12.2),
         FontId::proportional(12.2),
         text_color,
     );
@@ -975,7 +1117,7 @@ fn menu_row_button(
 }
 
 pub fn elide_text(text: &str, max_px: f32, font_size: f32) -> String {
-    let avg_char_w = (font_size * 0.56).max(4.5);
+    let avg_char_w = (font_size * 0.59).max(4.6);
     let max_chars = (max_px / avg_char_w).floor().max(1.0) as usize;
     let count = text.chars().count();
     if count <= max_chars {
@@ -987,6 +1129,253 @@ pub fn elide_text(text: &str, max_px: f32, font_size: f32) -> String {
         s.push('…');
         s
     }
+}
+
+/// Render a sleek, low-noise aggregate tile representing collapsed tiny siblings (`+ N мелких`).
+#[allow(clippy::too_many_arguments)]
+fn paint_collapsed_tile(
+    painter: &egui::Painter,
+    rect: Rect,
+    grp: &CollapsedGroup,
+    depth: u8,
+    is_hovered: bool,
+    has_filter: bool,
+    zoom_alpha: f32,
+    tokens: &ThemeTokens,
+) {
+    let (mut base_fill, hatch_col, border_col, text_col) = match tokens.mode {
+        ThemeMode::Dark => (
+            Color32::from_rgb(30, 38, 52),
+            Color32::from_rgba_unmultiplied(148, 168, 200, 26),
+            Color32::from_rgba_unmultiplied(128, 150, 184, 110),
+            Color32::from_rgb(198, 212, 232),
+        ),
+        ThemeMode::Light => (
+            Color32::from_rgb(228, 234, 244),
+            Color32::from_rgba_unmultiplied(84, 102, 134, 28),
+            Color32::from_rgba_unmultiplied(110, 128, 158, 125),
+            Color32::from_rgb(48, 60, 82),
+        ),
+    };
+    if has_filter {
+        base_fill = match tokens.mode {
+            ThemeMode::Dark => darken(base_fill, 0.35),
+            ThemeMode::Light => lighten(base_fill, 0.35),
+        };
+    } else if is_hovered {
+        base_fill = lighten(base_fill, 0.12);
+    }
+
+    let rounding = CornerRadius::same(if depth == 0 { 5 } else { 3 });
+    painter.rect_filled(rect, rounding, with_alpha(base_fill, (255.0 * zoom_alpha) as u8));
+
+    // Subtle crisp diagonal weave pattern distinguishing collapsed noise from single files
+    if rect.width() >= 14.0 && rect.height() >= 14.0 {
+        let clip = painter.with_clip_rect(rect.shrink(1.0));
+        let step = 10.0_f32;
+        let span = rect.width() + rect.height();
+        let mut d = 0.0_f32;
+        let st = Stroke::new(1.0_f32, with_alpha(hatch_col, (hatch_col.a() as f32 * zoom_alpha) as u8));
+        while d < span {
+            clip.line_segment(
+                [Pos2::new(rect.min.x + d, rect.min.y), Pos2::new(rect.min.x, rect.min.y + d)],
+                st,
+            );
+            d += step;
+        }
+    }
+
+    painter.rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(if is_hovered { 1.4_f32 } else { 1.0_f32 }, if is_hovered { tokens.accent } else { border_col }),
+        StrokeKind::Inside,
+    );
+
+    if rect.width() >= 48.0 && rect.height() >= 22.0 {
+        let clip = painter.with_clip_rect(rect.shrink(2.0));
+        let font_sz = if rect.width() >= 115.0 && rect.height() >= 44.0 {
+            11.5
+        } else {
+            9.8
+        };
+        let title = if rect.width() >= 96.0 {
+            format!("+ {} мелких", format_count(grp.hidden_count as u64))
+        } else {
+            format!("+{}", grp.hidden_count)
+        };
+        let label = elide_text(&title, rect.width() - 8.0, font_sz);
+        let col = with_alpha(text_col, (235.0 * zoom_alpha) as u8);
+        if rect.height() >= 40.0 {
+            let c = rect.center();
+            clip.text(
+                Pos2::new(c.x, c.y - font_sz * 0.56),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(font_sz),
+                col,
+            );
+            clip.text(
+                Pos2::new(c.x, c.y + font_sz * 0.66),
+                Align2::CENTER_CENTER,
+                format_bytes_short(grp.total_bytes),
+                FontId::monospace((font_sz - 1.0).max(8.5)),
+                with_alpha(col, 200),
+            );
+        } else {
+            clip.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(font_sz),
+                col,
+            );
+        }
+    }
+}
+
+/// Floating glass tooltip for collapsed visual-noise groups, listing the top 4 hidden items in O(1)!
+#[allow(clippy::too_many_arguments)]
+fn paint_collapsed_tooltip(
+    ui: &egui::Ui,
+    bounds: Rect,
+    pointer: Pos2,
+    tree: &DiskTree,
+    current_root: u32,
+    grp: &CollapsedGroup,
+    metric: SizeMetric,
+    tokens: &ThemeTokens,
+) {
+    if (grp.parent_id as usize) >= tree.nodes.len() || (current_root as usize) >= tree.nodes.len() {
+        return;
+    }
+
+    // Collect top 4 largest hidden items directly from sorted sibling chain (O(4), zero alloc!)
+    let mut preview: [(u32, u64); 4] = [(NONE, 0); 4];
+    let mut preview_len = 0usize;
+    let mut cur = grp.first_hidden_node;
+    while cur != NONE && (cur as usize) < tree.nodes.len() && preview_len < 4 {
+        let sz = tree.nodes[cur as usize].metric_size(metric);
+        if sz == 0 {
+            break;
+        }
+        preview[preview_len] = (cur, sz);
+        preview_len += 1;
+        cur = tree.nodes[cur as usize].next_sibling;
+    }
+
+    let parent_total = tree.nodes[grp.parent_id as usize].metric_size(metric).max(1) as f64;
+    let pct_parent = (grp.total_bytes as f64 / parent_total) * 100.0;
+    let is_nested = grp.parent_id != current_root;
+
+    let card_w = 330.0f32.min(bounds.width() - 24.0);
+    let card_h = 84.0 + (preview_len as f32) * 16.0 + 22.0;
+
+    let mut x = pointer.x + 16.0;
+    let mut y = pointer.y + 18.0;
+    if x + card_w > bounds.max.x - 8.0 {
+        x = (pointer.x - card_w - 14.0).max(bounds.min.x + 8.0);
+    }
+    if y + card_h > bounds.max.y - 8.0 {
+        y = (pointer.y - card_h - 14.0).max(bounds.min.y + 8.0);
+    }
+    let card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("diskpulse_canvas_tooltip"),
+    ));
+    painter.rect_filled(
+        card_rect.translate(Vec2::new(0.0, 4.0)).expand(2.0),
+        CornerRadius::same(10),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 85),
+    );
+    painter.rect_filled(card_rect, CornerRadius::same(8), tokens.tooltip_bg);
+    painter.rect_stroke(
+        card_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, tokens.border_strong),
+        StrokeKind::Inside,
+    );
+
+    let pad = 11.0;
+    painter.circle_filled(
+        Pos2::new(card_rect.min.x + pad + 4.0, card_rect.min.y + pad + 7.0),
+        4.5,
+        tokens.text_muted,
+    );
+    painter.text(
+        Pos2::new(card_rect.min.x + pad + 15.0, card_rect.min.y + pad + 7.0),
+        Align2::LEFT_CENTER,
+        format!("+ {} мелких объектов", format_count(grp.hidden_count as u64)),
+        FontId::proportional(13.0),
+        tokens.text_primary,
+    );
+    painter.text(
+        Pos2::new(card_rect.max.x - pad, card_rect.min.y + pad + 7.0),
+        Align2::RIGHT_CENTER,
+        format!("{pct_parent:.1}% папки"),
+        FontId::monospace(10.8),
+        tokens.accent,
+    );
+
+    let parent_path = tree.full_path(grp.parent_id);
+    painter.text(
+        Pos2::new(card_rect.min.x + pad, card_rect.min.y + pad + 24.0),
+        Align2::LEFT_CENTER,
+        elide_middle(&parent_path, 45),
+        FontId::monospace(10.0),
+        tokens.text_muted,
+    );
+
+    let div_y = card_rect.min.y + pad + 35.0;
+    painter.add(Shape::line_segment(
+        [Pos2::new(card_rect.min.x + pad, div_y), Pos2::new(card_rect.max.x - pad, div_y)],
+        Stroke::new(1.0_f32, tokens.border),
+    ));
+
+    painter.text(
+        Pos2::new(card_rect.min.x + pad, div_y + 14.0),
+        Align2::LEFT_CENTER,
+        format!("Суммарный объём: {}", format_bytes(grp.total_bytes)),
+        FontId::proportional(12.0),
+        tokens.text_primary,
+    );
+
+    let mut row_y = div_y + 33.0;
+    for &(nid, sz) in &preview[..preview_len] {
+        let nm = tree.node_name(nid);
+        let is_d = tree.nodes[nid as usize].is_dir();
+        let line = format!("{} {}", if is_d { "›" } else { "•" }, elide_text(nm, card_w - 110.0, 10.5));
+        painter.text(
+            Pos2::new(card_rect.min.x + pad + 2.0, row_y),
+            Align2::LEFT_CENTER,
+            line,
+            FontId::proportional(10.5),
+            tokens.text_secondary,
+        );
+        painter.text(
+            Pos2::new(card_rect.max.x - pad, row_y),
+            Align2::RIGHT_CENTER,
+            format_bytes_short(sz),
+            FontId::monospace(10.2),
+            tokens.text_muted,
+        );
+        row_y += 16.0;
+    }
+
+    let hint = if is_nested {
+        "Клик — открыть папку и увидеть подробнее"
+    } else {
+        "Клик — выделить первый объект в дереве слева"
+    };
+    painter.text(
+        Pos2::new(card_rect.min.x + pad, card_rect.max.y - 12.0),
+        Align2::LEFT_CENTER,
+        hint,
+        FontId::proportional(10.3),
+        tokens.success,
+    );
 }
 
 fn elide_middle(text: &str, max_chars: usize) -> String {
@@ -1250,7 +1639,7 @@ fn paint_virtual_tooltip(
         painter.text(
             Pos2::new(card_rect.min.x + pad, div_y + 52.0),
             Align2::LEFT_CENTER,
-            "Совет: нажмите «⚡ MFT (Админ)» для полного доступа.",
+            "Совет: нажмите «MFT (Админ)» для полного доступа.",
             FontId::proportional(10.8),
             tokens.warning,
         );

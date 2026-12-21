@@ -268,7 +268,7 @@ pub fn show_sunburst_canvas(
         let disp_node = &params.tree.nodes[display_id as usize];
         let disp_name = params.tree.node_name(display_id);
         let sub = if hovered_hub && params.current_root != 0 {
-            "⬆ Клик — наверх".to_owned()
+            "↑ Клик — наверх".to_owned()
         } else if disp_node.is_dir() {
             format!("{} файлов", format_count(disp_node.file_count as u64))
         } else {

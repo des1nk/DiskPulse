@@ -1,6 +1,20 @@
 use eframe::egui::{Pos2, Rect};
 
-use crate::model::{is_virtual_node, DiskTree, SizeMetric, VIRTUAL_FREE, VIRTUAL_UNACCOUNTED};
+use crate::model::{
+    is_virtual_node, DiskTree, SizeMetric, NONE, VIRTUAL_COLLAPSED, VIRTUAL_FREE,
+    VIRTUAL_UNACCOUNTED,
+};
+
+/// Metadata for a single collapsed visual-noise tile representing tiny low-area sibling items.
+#[derive(Clone, Copy, Debug)]
+pub struct CollapsedGroup {
+    pub parent_id: u32,
+    pub hidden_count: u32,
+    pub total_bytes: u64,
+    /// First sibling node in the collapsed tail (sorted descending by size, so walking
+    /// `next_sibling` from here yields the largest hidden items in O(1) for tooltip previews!).
+    pub first_hidden_node: u32,
+}
 
 /// A single rendered rectangle in the nested Squarified Cushion Treemap.
 #[derive(Clone, Copy, Debug)]
@@ -13,6 +27,8 @@ pub struct TreemapTile {
     pub is_dir: bool,
     pub has_rendered_children: bool,
     pub color_seed: u32,
+    /// Index into `TreemapCache::collapsed_groups` when `node_id == VIRTUAL_COLLAPSED`, else `NONE`.
+    pub collapsed_idx: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,16 +44,30 @@ struct LayoutKey {
     h: i32,
 }
 
+/// Internal encoded ID for `squarify_into` so collapsed groups carry their index cleanly.
+const COLLAPSED_ITEM_TAG: u32 = 0x4000_0000;
+
 /// Cached nested squarified treemap layout — recomputed ONLY when canvas size, folder, or metric changes!
 #[derive(Default)]
 pub struct TreemapCache {
     key: Option<LayoutKey>,
     pub tiles: Vec<TreemapTile>,
+    pub collapsed_groups: Vec<CollapsedGroup>,
 }
 
 impl TreemapCache {
     pub fn invalidate(&mut self) {
         self.key = None;
+    }
+
+    /// Look up metadata for a collapsed noise tile.
+    #[inline]
+    pub fn collapsed_info(&self, tile: &TreemapTile) -> Option<&CollapsedGroup> {
+        if tile.node_id == VIRTUAL_COLLAPSED && tile.collapsed_idx != NONE {
+            self.collapsed_groups.get(tile.collapsed_idx as usize)
+        } else {
+            None
+        }
     }
 
     /// Ensure cached layout matches current parameters.
@@ -69,6 +99,7 @@ impl TreemapCache {
         }
 
         self.tiles.clear();
+        self.collapsed_groups.clear();
         if canvas.width() >= 12.0 && canvas.height() >= 12.0 && (root_id as usize) < tree.nodes.len()
         {
             let root_seed = resolve_stable(root_id, stable_ids);
@@ -120,89 +151,187 @@ impl TreemapCache {
         stable_ids: Option<&[u32]>,
     ) {
         let area_px = (bounds.width() as f64) * (bounds.height() as f64);
-        if area_px < 90.0 || self.tiles.len() > 1200 {
+        if area_px < 120.0 || self.tiles.len() > 1100 {
             return;
         }
 
-        // Collect children with positive size (already sorted desc by metric in DiskTree!)
-        let mut items: Vec<(u32, f64)> = Vec::with_capacity(64);
-        let mut total_val: f64 = 0.0;
+        // Limits for explicit tiles per container: eliminates 1-pixel visual noise while
+        // preserving exact total area via a single aggregated `+ N мелких` tile!
+        let max_explicit: usize = if depth == 0 { 60 } else { 22 };
+        let min_item_area: f64 = if depth == 0 { 220.0 } else { 320.0 };
+
+        // Pass 1: Scan direct positive-sized children (already sorted descending by metric).
+        // We keep up to `max_explicit + 2` candidates in a tiny stack-friendly Vec while summing
+        // EVERY remaining positive sibling so total area & byte counts are 100% exact!
+        let mut head_items: Vec<(u32, u64)> = Vec::with_capacity(max_explicit + 2);
+        let mut children_total: u64 = 0;
+        let mut positive_count: u32 = 0;
+        let mut overflow_first: u32 = NONE;
+
         for child_id in tree.children(parent_id) {
-            let sz = tree.nodes[child_id as usize].metric_size(metric) as f64;
-            if sz <= 0.0 {
+            let sz = tree.nodes[child_id as usize].metric_size(metric);
+            if sz == 0 {
                 // Children are sorted descending by metric: remaining siblings are also 0
                 break;
             }
-            total_val += sz;
-            items.push((child_id, sz));
-            // Cap per-container rendered siblings at 180 so huge flat directories stay instant
-            if items.len() >= 180 {
+            children_total = children_total.saturating_add(sz);
+            positive_count = positive_count.saturating_add(1);
+            if head_items.len() < max_explicit + 2 {
+                head_items.push((child_id, sz));
+            } else if overflow_first == NONE {
+                overflow_first = child_id;
+            }
+        }
+
+        // Virtual volume blocks (`Свободное место`, `Система / Недоступно`) at volume root
+        let mut virtual_items: Vec<(u32, u64)> = Vec::new();
+        let mut virtual_total: u64 = 0;
+        if depth == 0 && parent_id == 0 && show_free_space {
+            let (free_b, unaccounted_b) = tree.virtual_volume_blocks(metric);
+            if free_b > 0 {
+                virtual_items.push((VIRTUAL_FREE, free_b));
+                virtual_total = virtual_total.saturating_add(free_b);
+            }
+            if unaccounted_b > 0 {
+                virtual_items.push((VIRTUAL_UNACCOUNTED, unaccounted_b));
+                virtual_total = virtual_total.saturating_add(unaccounted_b);
+            }
+        }
+
+        let grand_total = children_total.saturating_add(virtual_total);
+        if grand_total == 0 {
+            return;
+        }
+
+        let scale = area_px / (grand_total as f64);
+
+        // Decide how many leading real items stay explicit vs collapse into a clean noise group.
+        let mut keep_real = 0usize;
+        let mut kept_real_bytes: u64 = 0;
+        for (idx, &(_, sz)) in head_items.iter().enumerate() {
+            if idx >= max_explicit {
+                break;
+            }
+            let px_area = (sz as f64) * scale;
+            let meets_threshold = px_area >= min_item_area
+                || (depth == 0 && idx < 8 && px_area >= 36.0);
+            if meets_threshold {
+                keep_real += 1;
+                kept_real_bytes = kept_real_bytes.saturating_add(sz);
+            } else {
                 break;
             }
         }
 
-        // Inject synthetic `[Свободное место]` and `[Система / Недоступно]` blocks at volume root!
-        if depth == 0 && parent_id == 0 && show_free_space {
-            let (free_b, unaccounted_b) = tree.virtual_volume_blocks(metric);
-            let mut added_virtual = false;
-            if free_b > 0 {
-                items.push((VIRTUAL_FREE, free_b as f64));
-                total_val += free_b as f64;
-                added_virtual = true;
-            }
-            if unaccounted_b > 0 {
-                items.push((VIRTUAL_UNACCOUNTED, unaccounted_b as f64));
-                total_val += unaccounted_b as f64;
-                added_virtual = true;
-            }
-            if added_virtual {
-                items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        // Never collapse a lone single remaining item into `+ 1 мелких`!
+        let mut hidden_count = positive_count.saturating_sub(keep_real as u32);
+        if hidden_count == 1 && keep_real < head_items.len() {
+            let lone_sz = head_items[keep_real].1;
+            if (lone_sz as f64) * scale >= 20.0 || (depth == 0 && keep_real == 0) {
+                keep_real += 1;
+                kept_real_bytes = kept_real_bytes.saturating_add(lone_sz);
+                hidden_count = 0;
             }
         }
 
-        if items.is_empty() || total_val <= 0.0 {
+        // At depth == 0, ensure at least 1 real item is visible if there are no virtual items and only 1 child
+        if depth == 0 && keep_real == 0 && positive_count == 1 && !head_items.is_empty() {
+            keep_real = 1;
+            kept_real_bytes = head_items[0].1;
+            hidden_count = 0;
+        }
+
+        // Inside nested folder previews (depth >= 1), if ZERO individual children are big enough
+        // to be readable, skip nesting so the parent renders cleanly as a single sleek folder tile!
+        if depth >= 1 && keep_real == 0 {
             return;
         }
 
-        // Prune invisible sub-pixel tail items so squarify & GPU rendering stay < 2ms/frame
-        let min_item_area = if depth == 0 { 28.0 } else { 48.0 };
-        let scale = area_px / total_val;
-        let keep_count = items
-            .iter()
-            .take_while(|&&(_, sz)| sz * scale >= min_item_area)
-            .count()
-            .max(1);
-        items.truncate(keep_count);
-        let kept_total: f64 = items.iter().map(|&(_, s)| s).sum();
-        if kept_total <= 0.0 {
+        let hidden_bytes = children_total.saturating_sub(kept_real_bytes);
+
+        // Assemble final items for Squarified Treemap layout
+        let mut items: Vec<(u32, f64)> =
+            Vec::with_capacity(keep_real + virtual_items.len() + 1);
+        for &(cid, sz) in &head_items[..keep_real] {
+            items.push((cid, sz as f64));
+        }
+        for &(vid, sz) in &virtual_items {
+            items.push((vid, sz as f64));
+        }
+
+        // Collapse remaining tiny siblings (`hidden_count >= 2`) into ONE clean aggregated tile
+        // whenever its combined area is drawable (>= 16 px²).
+        if hidden_count >= 2 && hidden_bytes > 0 && (hidden_bytes as f64) * scale >= 16.0 {
+            let first_hidden_node = if keep_real < head_items.len() {
+                head_items[keep_real].0
+            } else {
+                overflow_first
+            };
+            let grp_idx = self.collapsed_groups.len() as u32;
+            self.collapsed_groups.push(CollapsedGroup {
+                parent_id,
+                hidden_count,
+                total_bytes: hidden_bytes,
+                first_hidden_node,
+            });
+            items.push((COLLAPSED_ITEM_TAG | grp_idx, hidden_bytes as f64));
+        }
+
+        if items.is_empty() {
             return;
         }
 
-        // Bruls, Huizing, van Wijk Squarified Treemap layout
+        // Keep items strictly sorted descending so Bruls squarified partitioning maintains near-1:1 aspect ratios!
+        items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let layout_total: f64 = items.iter().map(|&(_, s)| s).sum();
+        if layout_total <= 0.0 {
+            return;
+        }
+
         let mut placed: Vec<(u32, Rect)> = Vec::with_capacity(items.len());
-        squarify_into(&items, kept_total, bounds, &mut placed);
+        squarify_into(&items, layout_total, bounds, &mut placed);
 
         let gap = if depth == 0 { 2.0 } else { 1.2 };
 
-        for (child_id, raw_rect) in placed {
+        for (raw_id, raw_rect) in placed {
             let rect = shrink_rect(raw_rect, gap);
             if rect.width() < 2.0 || rect.height() < 2.0 {
                 continue;
             }
 
-            if is_virtual_node(child_id) {
+            if is_virtual_node(raw_id) {
                 self.tiles.push(TreemapTile {
-                    node_id: child_id,
-                    stable_id: child_id,
+                    node_id: raw_id,
+                    stable_id: raw_id,
                     rect,
                     depth,
                     is_dir: false,
                     has_rendered_children: false,
-                    color_seed: child_id,
+                    color_seed: raw_id,
+                    collapsed_idx: NONE,
                 });
                 continue;
             }
 
+            if (raw_id & COLLAPSED_ITEM_TAG) != 0 {
+                let grp_idx = raw_id & !COLLAPSED_ITEM_TAG;
+                let parent_stable = resolve_stable(parent_id, stable_ids);
+                // Deterministic stable ID per parent container so collapsed tiles morph smoothly in live mode
+                let stable = 0x8000_0000 | (parent_stable & 0x7FFF_FFFF);
+                self.tiles.push(TreemapTile {
+                    node_id: VIRTUAL_COLLAPSED,
+                    stable_id: stable,
+                    rect,
+                    depth,
+                    is_dir: false,
+                    has_rendered_children: false,
+                    color_seed: top_seed,
+                    collapsed_idx: grp_idx,
+                });
+                continue;
+            }
+
+            let child_id = raw_id;
             let node = &tree.nodes[child_id as usize];
             let is_dir = node.is_dir();
             let stable = resolve_stable(child_id, stable_ids);
@@ -213,7 +342,7 @@ impl TreemapCache {
             let pad = if depth == 0 { 3.0 } else { 2.0 };
             let can_nest = is_dir
                 && depth < max_depth
-                && node.first_child != crate::model::NONE
+                && node.first_child != NONE
                 && rect.width() >= 76.0
                 && rect.height() >= (header_h + 34.0);
 
@@ -240,6 +369,7 @@ impl TreemapCache {
                 is_dir,
                 has_rendered_children: false,
                 color_seed: seed,
+                collapsed_idx: NONE,
             });
 
             if let Some(inner) = inner_rect {
@@ -265,7 +395,7 @@ impl TreemapCache {
 
 #[inline]
 fn resolve_stable(node_id: u32, stable_ids: Option<&[u32]>) -> u32 {
-    if is_virtual_node(node_id) {
+    if is_virtual_node(node_id) || node_id == VIRTUAL_COLLAPSED {
         return node_id;
     }
     stable_ids
@@ -395,6 +525,7 @@ mod tests {
 
         // Expect container FolderA + nested f1 & f2 + sibling f3
         assert_eq!(cache.tiles.len(), 4);
+        assert!(cache.collapsed_groups.is_empty());
         for t in &cache.tiles {
             assert!(t.rect.min.x >= canvas.min.x - 0.1);
             assert!(t.rect.min.y >= canvas.min.y - 0.1);
@@ -411,5 +542,51 @@ mod tests {
 
         let f3_rect = cache.find_rect(f3).expect("f3 placed");
         assert_eq!(cache.hit_test(f3_rect.center()).map(|t| t.node_id), Some(f3));
+    }
+
+    #[test]
+    fn treemap_collapses_tiny_visual_noise_and_conserves_exact_bytes() {
+        let mut tree = DiskTree::new(r"C:\".to_owned(), 4096);
+        let big1 = tree.add_child(0, "vm.vhdx", 200_000_000, 200_000_000, 0);
+        let big2 = tree.add_child(0, "backup.zip", 200_000_000, 200_000_000, 0);
+        // 3,000 tiny 200 KB files = 600 MB total (60% of disk, yet each is only 0.02% -> pure noise!)
+        for i in 0..3000u32 {
+            tree.add_child(0, &format!("tiny_{i:04}.dll"), 200_000, 200_000, 0);
+        }
+        tree.finalize(SizeMetric::Logical);
+
+        let canvas = Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 600.0));
+        let mut cache = TreemapCache::default();
+        cache.ensure_layout(&tree, 0, canvas, SizeMetric::Logical, 2, false, 1, None);
+
+        // Must NOT explode into 180+ micro-slivers! Should keep top big files + 1 clean collapsed tile!
+        assert!(cache.tiles.len() <= 15, "too many noisy tiles: {}", cache.tiles.len());
+        let collapsed_tile = cache
+            .tiles
+            .iter()
+            .find(|t| t.node_id == VIRTUAL_COLLAPSED)
+            .expect("expected collapsed noise tile");
+        let grp = cache.collapsed_info(collapsed_tile).expect("collapsed info");
+
+        // Exact conservation of bytes: explicit tiles + collapsed tile == 1,000,000,000 bytes!
+        let explicit_bytes: u64 = cache
+            .tiles
+            .iter()
+            .filter(|t| t.node_id != VIRTUAL_COLLAPSED)
+            .map(|t| tree.nodes[t.node_id as usize].size)
+            .sum();
+        assert_eq!(explicit_bytes + grp.total_bytes, 1_000_000_000);
+        assert!(grp.hidden_count >= 2990);
+        assert!(cache.find_rect(big1).is_some());
+        assert!(cache.find_rect(big2).is_some());
+
+        // Collapsed tile area must truthfully occupy ~60% of the canvas (not discarded!)
+        let collapsed_area = collapsed_tile.rect.width() * collapsed_tile.rect.height();
+        let canvas_area = canvas.width() * canvas.height();
+        let ratio = collapsed_area / canvas_area;
+        assert!(
+            (0.55..=0.65).contains(&ratio),
+            "collapsed tile area ratio expected ~0.60, got {ratio:.3}"
+        );
     }
 }

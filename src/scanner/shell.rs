@@ -8,6 +8,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
+use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
 };
@@ -19,6 +20,8 @@ use windows_sys::Win32::UI::Shell::{
     SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+const DRIVE_REMOTE: u32 = 4;
 
 /// Encode a Rust `&str` as null-terminated UTF-16 (`Vec<u16>`).
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -169,17 +172,47 @@ pub fn show_properties(path: &str) {
     }
 }
 
-/// Safely move a file or folder to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
-pub fn move_to_recycle_bin(path: &str) -> Result<(), String> {
+/// Returns `true` if `path` resides on a remote SMB share (UNC path `\\...` or a mapped
+/// network drive `DRIVE_REMOTE`). On remote paths Windows has NO Recycle Bin — deletion is permanent!
+pub fn is_remote_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.starts_with(r"\\") {
+        // Long-path local prefix `\\?\C:\...` is local; `\\?\UNC\...` and `\\HOST\...` are remote!
+        if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+            return rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\");
+        }
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        let root = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        let wide = to_wide_null(&root);
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        return kind == DRIVE_REMOTE;
+    }
+    false
+}
+
+/// Safely move a local file/folder to the Windows Recycle Bin (`FOF_ALLOWUNDO`), OR perform
+/// explicit permanent deletion for remote SMB paths (where Windows does not support a Recycle Bin).
+pub fn delete_path(path: &str, is_remote: bool) -> Result<(), String> {
     let wide = to_wide_double_null(path);
     unsafe {
         let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
         op.wFunc = FO_DELETE;
         op.pFrom = wide.as_ptr();
-        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as u16;
+        op.fFlags = if is_remote {
+            (FOF_NOCONFIRMATION | FOF_SILENT) as u16
+        } else {
+            (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT) as u16
+        };
         let code = SHFileOperationW(&mut op);
         if code == 0 && op.fAnyOperationsAborted == 0 {
             Ok(())
+        } else if is_remote {
+            Err(format!(
+                "Не удалось удалить сетевой объект (код {code}). Проверьте права записи и не занят ли файл."
+            ))
         } else {
             Err(format!("Не удалось переместить в корзину (код {code})."))
         }
@@ -192,6 +225,20 @@ pub fn pick_folder_dialog() -> Option<String> {
         .set_title("Выберите папку для анализа")
         .pick_folder()
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Save interactive HTML report dialog.
+pub fn save_html_dialog(default_name: &str, content: &str) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Сохранить интерактивный HTML-отчёт DiskPulse")
+        .set_file_name(default_name)
+        .add_filter("Интерактивный отчёт HTML", &["html", "htm"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("Ошибка записи HTML: {e}"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 /// Save CSV export dialog.
@@ -222,5 +269,19 @@ pub fn current_process_memory_bytes() -> u64 {
         } else {
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_unc_and_local_paths_accurately() {
+        assert!(is_remote_path(r"\\PC-01\C$\Users\Ivan\backup.vhdx"));
+        assert!(is_remote_path(r"\\192.168.1.45\D$\Archive.zip"));
+        assert!(is_remote_path(r"\\?\UNC\FILESRV\Share\doc.pdf"));
+        assert!(!is_remote_path(r"C:\Users\Ivan\backup.vhdx"));
+        assert!(!is_remote_path(r"\\?\C:\Windows\Temp\a.tmp"));
     }
 }

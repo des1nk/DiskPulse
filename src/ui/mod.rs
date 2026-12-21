@@ -13,13 +13,15 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::model::{
-    format_bytes, format_bytes_short, format_count, format_duration, format_speed, DiskTree,
-    FileCategory, LiveSnapshot, SizeMetric, NONE,
+    export_html_report, format_bytes, format_bytes_short, format_count, format_duration,
+    format_speed, html_report::suggested_report_filename, DiskTree, FileCategory, LiveSnapshot,
+    SizeMetric, NONE,
 };
-use crate::scanner::remote::{enumerate_local_drives, DriveInfo};
+use crate::scanner::remote::{enumerate_local_drives, get_disk_space, DriveInfo};
 use crate::scanner::shell::{
-    current_process_memory_bytes, is_elevated, move_to_recycle_bin, open_in_terminal,
-    pick_folder_dialog, relaunch_as_admin, reveal_in_explorer, save_csv_dialog, show_properties,
+    current_process_memory_bytes, delete_path, is_elevated, is_remote_path, open_in_terminal,
+    pick_folder_dialog, relaunch_as_admin, reveal_in_explorer, save_csv_dialog, save_html_dialog,
+    show_properties,
 };
 use crate::scanner::{ActiveScan, ScanStatus, ScanTarget};
 use crate::viz::{
@@ -36,7 +38,8 @@ use treemap_view::{
     TreemapViewParams,
 };
 use widgets::{
-    depth_pill_button, drive_pill_button, vector_icon_button, VectorIcon, BAR_BTN_H,
+    depth_pill_button, draw_vector_icon, drive_pill_button, icon_label_button, vector_icon_button,
+    PillTone, VectorIcon, BAR_BTN_H,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,7 +483,8 @@ impl DiskPulseApp {
         }
     }
 
-    /// Execute safe Recycle Bin deletion and immediately update in-memory arena without full rescan.
+    /// Execute deletion (safe Recycle Bin locally, explicit permanent delete on remote SMB)
+    /// and immediately refresh in-memory arena, analytics, and free volume space!
     fn confirm_delete_node(&mut self, nid: u32) {
         let Some(ref mut tree) = self.tree else {
             return;
@@ -489,41 +493,31 @@ impl DiskPulseApp {
             return;
         }
         let path = tree.full_path(nid);
-        match move_to_recycle_bin(&path) {
+        let remote = is_remote_path(&path);
+        let del_alloc = tree.nodes[nid as usize].allocated;
+        match delete_path(&path, remote) {
             Ok(()) => {
-                // Zero out the deleted node & propagate delta up ancestors for instant UI update!
-                let del_size = tree.nodes[nid as usize].size;
-                let del_alloc = tree.nodes[nid as usize].allocated;
-                let del_files = tree.nodes[nid as usize].file_count;
-                let del_dirs = tree.nodes[nid as usize].dir_count
-                    + if tree.nodes[nid as usize].is_dir() { 1 } else { 0 };
-
-                tree.nodes[nid as usize].size = 0;
-                tree.nodes[nid as usize].allocated = 0;
-                tree.nodes[nid as usize].file_count = 0;
-                tree.nodes[nid as usize].dir_count = 0;
-                tree.nodes[nid as usize].first_child = NONE;
-
-                let mut cur = tree.nodes[nid as usize].parent;
-                let mut guard = 0;
-                while cur != NONE && guard < 256 {
-                    let p = &mut tree.nodes[cur as usize];
-                    p.size = p.size.saturating_sub(del_size);
-                    p.allocated = p.allocated.saturating_sub(del_alloc);
-                    p.file_count = p.file_count.saturating_sub(del_files);
-                    p.dir_count = p.dir_count.saturating_sub(del_dirs);
-                    cur = p.parent;
-                    guard += 1;
-                }
-
+                tree.mark_subtree_deleted(nid);
                 tree.sort_children_by(self.size_metric);
+                if tree.is_volume_root {
+                    if let Some((vol_total, vol_free)) = get_disk_space(&tree.root_path) {
+                        tree.volume_total_bytes = Some(vol_total);
+                        tree.volume_free_bytes = Some(vol_free);
+                    } else if let Some(prev_free) = tree.volume_free_bytes {
+                        tree.volume_free_bytes = Some(prev_free.saturating_add(del_alloc));
+                    }
+                }
                 self.tree_generation += 1;
                 self.treemap_cache.invalidate();
                 self.sunburst_cache.invalidate();
                 if self.selected_node == Some(nid) {
                     self.selected_node = None;
                 }
-                self.notify(format!("Перемещено в корзину: {path}"), false);
+                if remote {
+                    self.notify(format!("Удалено с удалённого ПК (безвозвратно): {path}"), false);
+                } else {
+                    self.notify(format!("Перемещено в корзину: {path}"), false);
+                }
             }
             Err(err) => {
                 self.notify(err, true);
@@ -536,6 +530,7 @@ impl DiskPulseApp {
         let mut do_pick_folder = false;
         let mut do_rescan = false;
         let mut toggle_metric = false;
+        let mut do_export_html = false;
         let mut do_export_csv = false;
         let mut do_elevate = false;
 
@@ -547,8 +542,8 @@ impl DiskPulseApp {
                     .stroke(Stroke::new(1.0_f32, tokens.border)),
             )
             .show(ctx, |ui| {
-                let compact = ui.available_width() < 1100.0
-                    || (self.drives.len() > 3 && ui.available_width() < 1180.0);
+                let extra_drives = self.drives.len().saturating_sub(2) as f32;
+                let compact = ui.available_width() < (1030.0 + extra_drives * 42.0);
                 egui::Sides::new().show(
                     ui,
                     |ui| {
@@ -594,65 +589,55 @@ impl DiskPulseApp {
                             }
                         }
 
-                        if ui
-                            .add(
-                                egui::Button::new(if compact { "📁" } else { "📁 Папка" })
-                                    .min_size(Vec2::new(0.0, BAR_BTN_H)),
-                            )
-                            .on_hover_text("Выбрать любую локальную папку для анализа")
-                            .clicked()
+                        if icon_label_button(
+                            ui,
+                            VectorIcon::Folder,
+                            if compact { None } else { Some("Папка") },
+                            PillTone::Normal,
+                            tokens,
+                        )
+                        .on_hover_text("Выбрать любую локальную папку для анализа")
+                        .clicked()
                         {
                             do_pick_folder = true;
                         }
 
-                        let remote_btn = egui::Button::new(
-                            egui::RichText::new(if compact { "🌐 ПК" } else { "🌐 Удалённый ПК" })
-                                .strong()
-                                .color(if self.remote_dialog.open {
-                                    Color32::WHITE
-                                } else {
-                                    tokens.text_primary
-                                }),
+                        if icon_label_button(
+                            ui,
+                            VectorIcon::Network,
+                            if compact { Some("ПК") } else { Some("Удалённый ПК") },
+                            if self.remote_dialog.open {
+                                PillTone::Active
+                            } else {
+                                PillTone::Normal
+                            },
+                            tokens,
                         )
-                        .fill(if self.remote_dialog.open {
-                            tokens.accent
-                        } else {
-                            tokens.bg_elevated
-                        })
-                        .min_size(Vec2::new(0.0, BAR_BTN_H));
-                        if ui
-                            .add(remote_btn)
-                            .on_hover_text("Анализ диска C$ / D$ на удалённом компьютере внутри домена")
-                            .clicked()
+                        .on_hover_text("Анализ диска C$ / D$ на удалённом компьютере внутри домена")
+                        .clicked()
                         {
                             self.remote_dialog.open = true;
                         }
 
                         ui.separator();
 
-                        // View mode switcher (uniform BAR_BTN_H height!)
-                        for (mode, full_lbl, short_lbl) in [
-                            (ViewMode::Treemap, "⊞ Плитки", "⊞"),
-                            (ViewMode::Sunburst, "◎ Кольца", "◎"),
-                            (ViewMode::TopFiles, "★ Топ", "★"),
+                        // View mode switcher (pixel-aligned vector icons, uniform BAR_BTN_H height!)
+                        for (mode, icon, full_lbl) in [
+                            (ViewMode::Treemap, VectorIcon::Treemap, "Плитки"),
+                            (ViewMode::Sunburst, VectorIcon::Sunburst, "Кольца"),
+                            (ViewMode::TopFiles, VectorIcon::TopFiles, "Топ"),
                         ] {
                             let active = self.view_mode == mode;
-                            let b = egui::Button::new(
-                                egui::RichText::new(if compact { short_lbl } else { full_lbl })
-                                    .size(12.0)
-                                    .color(if active {
-                                        Color32::WHITE
-                                    } else {
-                                        tokens.text_secondary
-                                    }),
+                            if icon_label_button(
+                                ui,
+                                icon,
+                                if compact { None } else { Some(full_lbl) },
+                                if active { PillTone::Active } else { PillTone::Normal },
+                                tokens,
                             )
-                            .fill(if active {
-                                tokens.accent
-                            } else {
-                                tokens.bg_elevated
-                            })
-                            .min_size(Vec2::new(if compact { 32.0 } else { 0.0 }, BAR_BTN_H));
-                            if ui.add(b).on_hover_text(full_lbl).clicked() {
+                            .on_hover_text(full_lbl)
+                            .clicked()
+                            {
                                 self.view_mode = mode;
                             }
                         }
@@ -678,61 +663,91 @@ impl DiskPulseApp {
                             self.theme_dirty = true;
                         }
 
-                        // Export CSV
-                        if self.tree.is_some()
-                            && !self.is_live_preview
-                            && ui
-                                .add(egui::Button::new("⬇ CSV").min_size(Vec2::new(0.0, BAR_BTN_H)))
-                                .on_hover_text("Экспортировать текущую папку в CSV (Excel UTF-8)")
-                                .clicked()
-                        {
-                            do_export_csv = true;
+                        // Export CSV & Interactive HTML report (1 click!)
+                        if self.tree.is_some() && !self.is_live_preview {
+                            if icon_label_button(
+                                ui,
+                                VectorIcon::Download,
+                                Some("CSV"),
+                                PillTone::Normal,
+                                tokens,
+                            )
+                            .on_hover_text("Экспортировать текущую папку в CSV (Excel UTF-8)")
+                            .clicked()
+                            {
+                                do_export_csv = true;
+                            }
+
+                            if icon_label_button(
+                                ui,
+                                VectorIcon::ReportHtml,
+                                Some("HTML"),
+                                PillTone::Normal,
+                                tokens,
+                            )
+                            .on_hover_text("Сохранить автономный интерактивный HTML-отчёт (карта, дерево, Топ-100 файлов, расширения)")
+                            .clicked()
+                            {
+                                do_export_html = true;
+                            }
                         }
 
                         // MFT Admin Turbo badge / button
                         if self.is_admin {
-                            egui::Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(56, 201, 134, 28))
-                                .stroke(Stroke::new(1.0_f32, tokens.success))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(egui::Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("⚡ MFT")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(tokens.success),
-                                    );
-                                })
-                                .response
-                                .on_hover_text("Запущено от имени администратора: прямое чтение NTFS $MFT активно");
-                        } else if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(if compact { "⚡ MFT" } else { "⚡ MFT (Админ)" })
-                                        .size(11.5)
-                                        .color(tokens.warning),
-                                )
-                                .fill(Color32::from_rgba_unmultiplied(245, 178, 66, 22))
-                                .stroke(Stroke::new(1.0_f32, tokens.warning))
-                                .min_size(Vec2::new(0.0, BAR_BTN_H)),
-                            )
-                            .on_hover_text(
-                                "Перезапустить с правами администратора для мгновенного чтения таблицы NTFS $MFT (как в WizTree)",
-                            )
-                            .clicked()
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(62.0, BAR_BTN_H), egui::Sense::hover());
+                            let p = ui.painter_at(rect);
+                            let fill = Color32::from_rgba_unmultiplied(56, 201, 134, 28);
+                            p.rect_filled(rect, CornerRadius::same(14), fill);
+                            p.rect_stroke(
+                                rect,
+                                CornerRadius::same(14),
+                                Stroke::new(1.0_f32, tokens.success),
+                                StrokeKind::Inside,
+                            );
+                            draw_vector_icon(
+                                &p,
+                                Pos2::new(rect.min.x + 15.0, rect.center().y),
+                                VectorIcon::Bolt,
+                                tokens.success,
+                                fill,
+                                0.86,
+                            );
+                            p.text(
+                                Pos2::new(rect.min.x + 26.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "MFT",
+                                FontId::proportional(11.5),
+                                tokens.success,
+                            );
+                            resp.on_hover_text(
+                                "Запущено от имени администратора: прямое чтение NTFS $MFT активно",
+                            );
+                        } else if icon_label_button(
+                            ui,
+                            VectorIcon::Bolt,
+                            Some(if compact { "MFT" } else { "MFT (Админ)" }),
+                            PillTone::WarningOutline,
+                            tokens,
+                        )
+                        .on_hover_text(
+                            "Перезапустить с правами администратора для мгновенного чтения таблицы NTFS $MFT (как в WizTree)",
+                        )
+                        .clicked()
                         {
                             do_elevate = true;
                         }
 
                         // Logical vs Allocated metric toggle
-                        if ui
-                            .add(
-                                egui::Button::new(format!("📊 {}", self.size_metric.label()))
-                                    .min_size(Vec2::new(0.0, BAR_BTN_H)),
-                            )
-                            .on_hover_text("Переключить: Логический размер ↔ Реальное место на диске (сжатые/sparse/OneDrive)")
-                            .clicked()
+                        if icon_label_button(
+                            ui,
+                            VectorIcon::Metric,
+                            Some(self.size_metric.label()),
+                            PillTone::Normal,
+                            tokens,
+                        )
+                        .on_hover_text("Переключить: Логический размер <-> Реальное место на диске (сжатые/sparse/OneDrive)")
+                        .clicked()
                         {
                             toggle_metric = true;
                         }
@@ -773,11 +788,29 @@ impl DiskPulseApp {
                 self.treemap_cache.invalidate();
                 self.sunburst_cache.invalidate();
             }
+        } else if do_export_html {
+            if let Some(ref tree) = self.tree {
+                let scope_path = tree.full_path(self.current_root);
+                let default_name = suggested_report_filename(&scope_path, "html");
+                let html = export_html_report(
+                    tree,
+                    self.current_root,
+                    self.size_metric,
+                    self.theme_mode == ThemeMode::Dark,
+                );
+                match save_html_dialog(&default_name, &html) {
+                    Ok(Some(path)) => self.notify(format!("HTML-отчёт сохранён: {path}"), false),
+                    Ok(None) => {}
+                    Err(e) => self.notify(e, true),
+                }
+            }
         } else if do_export_csv {
             if let Some(ref tree) = self.tree {
+                let scope_path = tree.full_path(self.current_root);
+                let default_name = suggested_report_filename(&scope_path, "csv");
                 let csv = tree.export_csv(self.current_root, self.size_metric);
-                match save_csv_dialog("diskpulse_report.csv", &csv) {
-                    Ok(Some(path)) => self.notify(format!("Отчёт сохранён: {path}"), false),
+                match save_csv_dialog(&default_name, &csv) {
+                    Ok(Some(path)) => self.notify(format!("CSV-отчёт сохранён: {path}"), false),
                     Ok(None) => {}
                     Err(e) => self.notify(e, true),
                 }
@@ -825,20 +858,35 @@ impl DiskPulseApp {
             )
             .show(ctx, |ui| {
                 let total_w = ui.available_width();
-                let right_reserved = if primary_done { 188.0_f32 } else { 155.0_f32 };
+                let right_reserved = if primary_done { 196.0_f32 } else { 164.0_f32 };
                 ui.horizontal(|ui| {
                     // Left live stats cleanly clipped so they NEVER touch the Stop button!
                     ui.allocate_ui_with_layout(
-                        Vec2::new((total_w - right_reserved).max(200.0), 22.0),
+                        Vec2::new((total_w - right_reserved).max(200.0), BAR_BTN_H),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_clip_rect(ui.max_rect());
-                            let lead_text = if primary_done {
-                                format!("✓ Основные папки готовы ({target_label}) • кэши:")
+                            let (ic_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                            let lead_icon = if primary_done {
+                                VectorIcon::Check
                             } else if is_remote {
-                                format!("🌐 Live: {target_label}")
+                                VectorIcon::Network
                             } else {
-                                format!("⚡ Live: {target_label}")
+                                VectorIcon::Bolt
+                            };
+                            draw_vector_icon(
+                                &ui.painter_at(ic_rect),
+                                ic_rect.center(),
+                                lead_icon,
+                                bar_accent,
+                                tokens.bg_card,
+                                0.92,
+                            );
+                            let lead_text = if primary_done {
+                                format!("Основные папки готовы ({target_label}) • кэши:")
+                            } else {
+                                format!("Live: {target_label}")
                             };
                             ui.label(
                                 egui::RichText::new(lead_text)
@@ -873,29 +921,22 @@ impl DiskPulseApp {
 
                     // Right timer + Stop/Finish button strictly anchored to far right
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (btn_lbl, btn_fill, btn_tip) = if primary_done {
+                        let (btn_icon, btn_lbl, btn_tone, btn_tip) = if primary_done {
                             (
-                                "✓ Завершить",
-                                tokens.success,
+                                VectorIcon::Check,
+                                "Завершить",
+                                PillTone::SuccessFilled,
                                 "Все основные папки (Users, Program Files, данные) уже просканированы!\nСейчас обходятся только мелкие кэши (WinSxS, node_modules, кэши браузеров).\nНажмите, чтобы сразу зафиксировать полную карту без ожидания.",
                             )
                         } else {
                             (
-                                "■ Стоп",
-                                tokens.danger,
+                                VectorIcon::Stop,
+                                "Стоп",
+                                PillTone::DangerFilled,
                                 "Остановить сканирование и сохранить все уже собранные папки на карте",
                             )
                         };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(btn_lbl)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(btn_fill),
-                            )
+                        if icon_label_button(ui, btn_icon, Some(btn_lbl), btn_tone, tokens)
                             .on_hover_text(btn_tip)
                             .clicked()
                         {
@@ -1087,13 +1128,17 @@ impl DiskPulseApp {
                     // Right zone: Depth (1x 2x 3x) + Filter box strictly laid out right-to-left without overlapping!
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        if !self.search_query.is_empty() && ui.small_button("✕").clicked() {
+                        if !self.search_query.is_empty()
+                            && vector_icon_button(ui, VectorIcon::Close, false, true, tokens)
+                                .on_hover_text("Очистить фильтр")
+                                .clicked()
+                        {
                             self.search_query.clear();
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search_query)
                                 .desired_width(145.0)
-                                .hint_text("🔍 Фильтр / *.iso..."),
+                                .hint_text("Фильтр / *.iso..."),
                         );
 
                         if self.view_mode == ViewMode::Treemap {
@@ -1204,7 +1249,15 @@ impl DiskPulseApp {
                                     .size(14.0)
                                     .color(tokens.text_primary),
                             );
-                            if ui.small_button("↻ Обновить диски").clicked() {
+                            if icon_label_button(
+                                ui,
+                                VectorIcon::Refresh,
+                                Some("Обновить диски"),
+                                PillTone::Normal,
+                                tokens,
+                            )
+                            .clicked()
+                            {
                                 refresh_drives = true;
                             }
                         });
@@ -1267,7 +1320,7 @@ impl DiskPulseApp {
                                 );
 
                                 let fs_badge = if drv.is_ntfs() && self.is_admin {
-                                    format!("{} • ⚡ MFT Turbo", drv.filesystem)
+                                    format!("{} • MFT Turbo", drv.filesystem)
                                 } else if !drv.filesystem.is_empty() {
                                     format!("{} • {}", drv.filesystem, drv.kind.label())
                                 } else {
@@ -1352,9 +1405,9 @@ impl DiskPulseApp {
                             ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
                             let card_w = ((max_w - 24.0) / 2.0).clamp(260.0, 420.0);
 
-                            // Remote Domain PC card
+                            // Remote Domain PC card with matching 42x42 vector icon badge
                             let (r_rect, r_resp) = ui.allocate_exact_size(
-                                Vec2::new(card_w, 92.0),
+                                Vec2::new(card_w, 96.0),
                                 egui::Sense::click(),
                             );
                             let p = ui.painter_at(r_rect);
@@ -1372,24 +1425,37 @@ impl DiskPulseApp {
                                 ),
                                 StrokeKind::Inside,
                             );
+                            let r_badge = Rect::from_min_size(
+                                Pos2::new(r_rect.min.x + 14.0, r_rect.min.y + 14.0),
+                                Vec2::new(42.0, 42.0),
+                            );
+                            p.rect_filled(r_badge, CornerRadius::same(8), tokens.accent_soft);
+                            draw_vector_icon(
+                                &p,
+                                r_badge.center(),
+                                VectorIcon::Network,
+                                tokens.accent,
+                                tokens.accent_soft,
+                                1.5,
+                            );
                             p.text(
-                                Pos2::new(r_rect.min.x + 16.0, r_rect.min.y + 26.0),
+                                Pos2::new(r_rect.min.x + 68.0, r_rect.min.y + 25.0),
                                 Align2::LEFT_CENTER,
-                                "🌐 Удалённый компьютер в домене",
-                                FontId::proportional(14.5),
+                                "Удалённый компьютер в домене",
+                                FontId::proportional(14.2),
                                 tokens.text_primary,
                             );
                             p.text(
-                                Pos2::new(r_rect.min.x + 16.0, r_rect.min.y + 49.0),
+                                Pos2::new(r_rect.min.x + 68.0, r_rect.min.y + 46.0),
                                 Align2::LEFT_CENTER,
-                                r"Анализ \\COMPUTER\C$, поиск шар и обзор ПК домена",
-                                FontId::proportional(11.5),
+                                r"Анализ \\COMPUTER\C$, поиск шар и обзор ПК",
+                                FontId::proportional(11.3),
                                 tokens.text_secondary,
                             );
                             p.text(
-                                Pos2::new(r_rect.min.x + 16.0, r_rect.min.y + 70.0),
+                                Pos2::new(r_rect.min.x + 16.0, r_rect.max.y - 17.0),
                                 Align2::LEFT_CENTER,
-                                "Поддержка Kerberos SSO и ручного ввода учётных данных →",
+                                "Поддержка Kerberos SSO, 32 SMB-потока и «Быстрый обзор» →",
                                 FontId::proportional(11.0),
                                 tokens.accent,
                             );
@@ -1397,9 +1463,9 @@ impl DiskPulseApp {
                                 open_remote = true;
                             }
 
-                            // Pick Folder card
+                            // Pick Folder card with matching 42x42 vector icon badge
                             let (f_rect, f_resp) = ui.allocate_exact_size(
-                                Vec2::new(card_w, 92.0),
+                                Vec2::new(card_w, 96.0),
                                 egui::Sense::click(),
                             );
                             let pf = ui.painter_at(f_rect);
@@ -1417,22 +1483,35 @@ impl DiskPulseApp {
                                 ),
                                 StrokeKind::Inside,
                             );
+                            let f_badge = Rect::from_min_size(
+                                Pos2::new(f_rect.min.x + 14.0, f_rect.min.y + 14.0),
+                                Vec2::new(42.0, 42.0),
+                            );
+                            pf.rect_filled(f_badge, CornerRadius::same(8), tokens.accent_soft);
+                            draw_vector_icon(
+                                &pf,
+                                f_badge.center(),
+                                VectorIcon::Folder,
+                                tokens.accent,
+                                tokens.accent_soft,
+                                1.5,
+                            );
                             pf.text(
-                                Pos2::new(f_rect.min.x + 16.0, f_rect.min.y + 26.0),
+                                Pos2::new(f_rect.min.x + 68.0, f_rect.min.y + 25.0),
                                 Align2::LEFT_CENTER,
-                                "📁 Выбрать конкретную папку",
-                                FontId::proportional(14.5),
+                                "Выбрать конкретную папку",
+                                FontId::proportional(14.2),
                                 tokens.text_primary,
                             );
                             pf.text(
-                                Pos2::new(f_rect.min.x + 16.0, f_rect.min.y + 49.0),
+                                Pos2::new(f_rect.min.x + 68.0, f_rect.min.y + 46.0),
                                 Align2::LEFT_CENTER,
-                                "Быстрый многопоточный разбор выбранного каталога",
-                                FontId::proportional(11.5),
+                                "Быстрый многопоточный разбор каталога",
+                                FontId::proportional(11.3),
                                 tokens.text_secondary,
                             );
                             pf.text(
-                                Pos2::new(f_rect.min.x + 16.0, f_rect.min.y + 70.0),
+                                Pos2::new(f_rect.min.x + 16.0, f_rect.max.y - 17.0),
                                 Align2::LEFT_CENTER,
                                 "Открыть диалог выбора папки →",
                                 FontId::proportional(11.0),
@@ -1500,7 +1579,7 @@ impl DiskPulseApp {
                                     let root = &tree.nodes[0];
                                     let total_sz = root.metric_size(self.size_metric);
                                     ui.label(
-                                        egui::RichText::new(format!("⚡ {}", tree.engine_name))
+                                        egui::RichText::new(&tree.engine_name)
                                             .size(11.0)
                                             .strong()
                                             .color(tokens.accent),
@@ -1550,7 +1629,7 @@ impl DiskPulseApp {
                                         ui.separator();
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "⚡ Пропущено кэшей: {}",
+                                                "Пропущено кэшей: {}",
                                                 tree.skipped_fast_count
                                             ))
                                             .size(11.0)
@@ -1565,14 +1644,14 @@ impl DiskPulseApp {
                                         ui.separator();
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "⚠ Нет доступа: {}",
+                                                "Нет доступа: {}",
                                                 tree.access_denied_count
                                             ))
                                             .size(11.0)
                                             .color(tokens.warning),
                                         )
                                         .on_hover_text(
-                                            "Часть системных папок защищена правами доступа. Нажмите '⚡ MFT (Админ)' для полного анализа.",
+                                            "Часть системных папок защищена правами доступа. Нажмите 'MFT (Админ)' для полного анализа.",
                                         );
                                     }
                                 } else {
@@ -1618,30 +1697,95 @@ impl DiskPulseApp {
             self.pending_delete_node = None;
             return;
         };
+        if (nid as usize) >= tree.nodes.len() {
+            self.pending_delete_node = None;
+            return;
+        }
         let path = tree.full_path(nid);
+        let remote = is_remote_path(&path);
         let node = tree.nodes[nid as usize];
         let mut confirm = false;
         let mut close = false;
 
-        egui::Window::new("Подтверждение удаления в корзину")
+        let win_title = if remote {
+            "Безвозвратное удаление по сети (SMB)"
+        } else {
+            "Подтверждение удаления в корзину"
+        };
+
+        egui::Window::new(win_title)
             .collapsible(false)
             .resizable(false)
+            .auto_sized()
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(430.0, 150.0))
+            .max_width(500.0)
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("Переместить выбранный объект в Корзину Windows?")
-                        .strong()
-                        .size(13.5),
-                );
+                ui.set_min_width(450.0);
+                ui.set_max_width(480.0);
+                if remote {
+                    let banner_fill = Color32::from_rgba_unmultiplied(236, 98, 118, 28);
+                    egui::Frame::new()
+                        .fill(banner_fill)
+                        .stroke(Stroke::new(1.2_f32, tokens.danger))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                                draw_vector_icon(
+                                    &ui.painter_at(ic_rect),
+                                    ic_rect.center(),
+                                    VectorIcon::Warning,
+                                    tokens.danger,
+                                    banner_fill,
+                                    1.25,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Сетевой путь (SMB): Корзина Windows недоступна!")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(tokens.danger),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Объект будет удалён с удалённого компьютера НАВСЕГДА без возможности восстановления.",
+                                        )
+                                        .size(11.5)
+                                        .color(tokens.text_primary),
+                                    );
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                } else {
+                    ui.label(
+                        egui::RichText::new("Переместить выбранный объект в Корзину Windows?")
+                            .strong()
+                            .size(13.5),
+                    );
+                    ui.add_space(6.0);
+                }
+
+                egui::Frame::new()
+                    .fill(tokens.bg_app)
+                    .stroke(Stroke::new(1.0_f32, tokens.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&path)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(if remote { tokens.danger } else { tokens.accent }),
+                            )
+                            .wrap(),
+                        );
+                    });
+
                 ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(&path)
-                        .monospace()
-                        .size(11.5)
-                        .color(tokens.accent),
-                );
-                ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!(
                         "Освободит: {} ({})",
@@ -1655,26 +1799,31 @@ impl DiskPulseApp {
                     .size(12.0)
                     .color(tokens.text_secondary),
                 );
+
                 ui.add_space(14.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new("🗑 В корзину")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(tokens.danger),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                        close = true;
-                    }
-                    if ui.button("Отмена").clicked() {
-                        close = true;
-                    }
-                });
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), BAR_BTN_H),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let (btn_icon, btn_text) = if remote {
+                            (VectorIcon::Warning, "Удалить навсегда")
+                        } else {
+                            (VectorIcon::Trash, "В корзину")
+                        };
+                        if icon_label_button(ui, btn_icon, Some(btn_text), PillTone::DangerFilled, tokens)
+                            .clicked()
+                        {
+                            confirm = true;
+                            close = true;
+                        }
+                        if ui
+                            .add(egui::Button::new("Отмена").min_size(Vec2::new(82.0, BAR_BTN_H)))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    },
+                );
             });
 
         if close {

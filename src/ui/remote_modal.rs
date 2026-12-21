@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Stroke, Vec2};
 use parking_lot::Mutex;
 
 use crate::scanner::remote::{
@@ -8,6 +8,7 @@ use crate::scanner::remote::{
     sanitize_host, RemoteCredentials, RemoteShareInfo,
 };
 use crate::scanner::ScanTarget;
+use crate::ui::widgets::{icon_label_button, PillTone, VectorIcon};
 use crate::viz::ThemeTokens;
 
 /// Async background discovery state for the Remote Domain PC dialog.
@@ -151,7 +152,7 @@ impl RemoteDialogState {
         let mut keep_open = self.open;
         let mut cancel_clicked = false;
 
-        egui::Window::new("🌐 Анализ удалённого ПК в домене")
+        egui::Window::new("Анализ удалённого ПК в домене")
             .open(&mut keep_open)
             .collapsible(false)
             .resizable(false)
@@ -172,7 +173,12 @@ impl RemoteDialogState {
                 ui.add_space(8.0);
 
                 // Hostname + Domain scan button
-                ui.label(egui::RichText::new("Имя компьютера (Hostname / FQDN / IP)").strong().size(12.0));
+                ui.label(
+                    egui::RichText::new("Имя компьютера (Hostname / FQDN / IP)")
+                        .strong()
+                        .size(12.0)
+                        .color(tokens.text_primary),
+                );
                 ui.horizontal(|ui| {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.host)
@@ -183,15 +189,16 @@ impl RemoteDialogState {
                         enter_submit = true;
                     }
 
-                    let browse_btn = ui.add_enabled(
-                        !self.hosts_loading,
-                        egui::Button::new(if self.hosts_loading {
-                            "⏳ Поиск..."
-                        } else {
-                            "🌐 ПК в домене"
-                        }),
-                    );
-                    if browse_btn.clicked() {
+                    let browse_btn = ui.add_enabled_ui(!self.hosts_loading, |ui| {
+                        icon_label_button(
+                            ui,
+                            VectorIcon::Network,
+                            Some(if self.hosts_loading { "Поиск..." } else { "ПК в домене" }),
+                            PillTone::Normal,
+                            tokens,
+                        )
+                    });
+                    if browse_btn.inner.clicked() {
                         self.trigger_domain_discovery();
                     }
                 });
@@ -247,7 +254,12 @@ impl RemoteDialogState {
                 ui.add_space(8.0);
 
                 // Drive / Share selector
-                ui.label(egui::RichText::new("Диск / Шара на удалённом ПК").strong().size(12.0));
+                ui.label(
+                    egui::RichText::new("Диск / Шара на удалённом ПК")
+                        .strong()
+                        .size(12.0)
+                        .color(tokens.text_primary),
+                );
                 ui.horizontal(|ui| {
                     let share_ed = ui.add(
                         egui::TextEdit::singleline(&mut self.share)
@@ -266,15 +278,16 @@ impl RemoteDialogState {
                             self.share = quick.to_owned();
                         }
                     }
-                    let find_shares = ui.add_enabled(
-                        !self.shares_loading,
-                        egui::Button::new(if self.shares_loading {
-                            "⏳ Опрос..."
-                        } else {
-                            "🔍 Найти диски/шары"
-                        }),
-                    );
-                    if find_shares.clicked() {
+                    let find_shares = ui.add_enabled_ui(!self.shares_loading, |ui| {
+                        icon_label_button(
+                            ui,
+                            VectorIcon::Search,
+                            Some(if self.shares_loading { "Опрос..." } else { "Найти диски/шары" }),
+                            PillTone::Normal,
+                            tokens,
+                        )
+                    });
+                    if find_shares.inner.clicked() {
                         self.trigger_share_discovery();
                     }
                 });
@@ -283,16 +296,18 @@ impl RemoteDialogState {
                     ui.horizontal_wrapped(|ui| {
                         let shares = self.discovered_shares.clone();
                         for sh in shares {
-                            let label = if sh.is_admin_drive {
-                                format!("💾 {}", sh.name)
-                            } else {
-                                format!("📁 {}", sh.name)
-                            };
-                            if ui
-                                .small_button(label)
-                                .on_hover_text(sh.remark)
-                                .clicked()
-                            {
+                            let resp = icon_label_button(
+                                ui,
+                                if sh.is_admin_drive {
+                                    VectorIcon::Drive
+                                } else {
+                                    VectorIcon::Folder
+                                },
+                                Some(&sh.name),
+                                PillTone::Normal,
+                                tokens,
+                            );
+                            if resp.on_hover_text(sh.remark).clicked() {
                                 self.share = sh.name;
                             }
                         }
@@ -321,7 +336,7 @@ impl RemoteDialogState {
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.fast_mode,
-                    "⚡ Быстрый обзор (пропустить WinSxS, DriverStore, node_modules и мелкие кэши)",
+                    "Быстрый обзор (пропустить WinSxS, DriverStore, node_modules и мелкие кэши)",
                 );
                 ui.label(
                     egui::RichText::new(
@@ -397,37 +412,48 @@ impl RemoteDialogState {
                     });
 
                 ui.add_space(12.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let go = ui.add_enabled(
-                        can_submit,
-                        egui::Button::new(
-                            egui::RichText::new("🚀 Сканировать удалённый ПК")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(tokens.accent)
-                        .min_size(Vec2::new(200.0, 32.0)),
-                    );
-                    if go.clicked() || (enter_submit && can_submit) {
-                        start_target = Some(self.commit_target());
-                    }
-                    if ui.button("Отмена").clicked() {
-                        cancel_clicked = true;
-                    }
-                    let clean_h = sanitize_host(&self.host);
-                    if !clean_h.is_empty()
-                        && ui
-                            .button("🔌 Сбросить SMB")
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), crate::ui::widgets::BAR_BTN_H),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let go = ui.add_enabled_ui(can_submit, |ui| {
+                            icon_label_button(
+                                ui,
+                                VectorIcon::Network,
+                                Some("Сканировать удалённый ПК"),
+                                PillTone::Active,
+                                tokens,
+                            )
+                        });
+                        if go.inner.clicked() || (enter_submit && can_submit) {
+                            start_target = Some(self.commit_target());
+                        }
+                        if ui
+                            .add(egui::Button::new("Отмена").min_size(Vec2::new(72.0, 28.0)))
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                        let clean_h = sanitize_host(&self.host);
+                        if !clean_h.is_empty()
+                            && icon_label_button(
+                                ui,
+                                VectorIcon::Close,
+                                Some("Сбросить SMB"),
+                                PillTone::Normal,
+                                tokens,
+                            )
                             .on_hover_text("Закрыть кэшированную SMB-сессию Windows к этому ПК (помогает при смене логина)")
                             .clicked()
-                    {
-                        let unc = build_unc_path(&clean_h, &self.share, "");
-                        disconnect_remote(&unc);
-                        disconnect_remote(&format!(r"\\{clean_h}\IPC$"));
-                        self.shares_error = None;
-                        self.status_info = Some("SMB-сессия сброшена.".to_owned());
-                    }
-                });
+                        {
+                            let unc = build_unc_path(&clean_h, &self.share, "");
+                            disconnect_remote(&unc);
+                            disconnect_remote(&format!(r"\\{clean_h}\IPC$"));
+                            self.shares_error = None;
+                            self.status_info = Some("SMB-сессия сброшена.".to_owned());
+                        }
+                    },
+                );
             });
 
         if start_target.is_some() || cancel_clicked {
