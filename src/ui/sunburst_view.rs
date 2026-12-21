@@ -10,7 +10,7 @@ use crate::viz::{
     ThemeMode, ThemeTokens,
 };
 
-use super::treemap_view::{elide_text, paint_rich_tooltip, show_node_context_menu, CanvasAction};
+use super::treemap_view::{elide_text, paint_rich_tooltip, CanvasAction};
 
 pub struct SunburstViewParams<'a> {
     pub tree: &'a DiskTree,
@@ -24,6 +24,7 @@ pub struct SunburstViewParams<'a> {
     pub search_query: &'a str,
     pub show_free_space: bool,
     pub is_live_scanning: bool,
+    pub suppress_tooltip: bool,
     pub stable_ids: Option<&'a [u32]>,
 }
 
@@ -87,27 +88,25 @@ pub fn show_sunburst_canvas(
         }
     }
 
-    // Store right-click target directly on cache (avoids calling response methods inside ui.memory_mut!)
+    // Right click opens our dedicated vertical context menu
     if response.secondary_clicked() {
-        cache.context_target = response
+        let pos = response
             .interact_pointer_pos()
-            .and_then(|p| cache.hit_test(p, center))
+            .or(pointer_pos)
+            .unwrap_or(center);
+        let target = cache
+            .hit_test(pos, center)
             .map(|a| a.node_id)
-            .filter(|&id| !is_virtual_node(id));
-    }
-    let context_target = cache
-        .context_target
-        .filter(|&id| (id as usize) < params.tree.nodes.len());
-    let arcs = &cache.arcs;
-
-    response.context_menu(|ui| {
-        if let Some(nid) = context_target {
-            show_node_context_menu(ui, params.tree, nid, params.is_live_scanning, &mut actions);
-        } else if params.current_root != 0 && ui.button("⬆ На уровень выше").clicked() {
-            actions.push(CanvasAction::GoUp);
-            ui.close_menu();
+            .filter(|&id| !is_virtual_node(id) && (id as usize) < params.tree.nodes.len());
+        if target.is_some() || params.current_root != 0 {
+            actions.push(CanvasAction::OpenContextMenu {
+                node_id: target,
+                pos,
+                allow_jump_to_map: false,
+            });
         }
-    });
+    }
+    let arcs = &cache.arcs;
 
     let painter = ui.painter_at(canvas_rect);
     painter.rect_filled(canvas_rect, CornerRadius::same(8), params.tokens.bg_app);
@@ -306,18 +305,20 @@ pub fn show_sunburst_canvas(
         params.tokens.text_muted,
     );
 
-    if let (Some(arc), Some(ptr)) = (hovered_arc, pointer_pos) {
-        paint_rich_tooltip(
-            ui,
-            canvas_rect,
-            ptr,
-            params.tree,
-            params.current_root,
-            arc.node_id,
-            params.metric,
-            params.is_live_scanning,
-            params.tokens,
-        );
+    if !params.suppress_tooltip {
+        if let (Some(arc), Some(ptr)) = (hovered_arc, pointer_pos) {
+            paint_rich_tooltip(
+                ui,
+                canvas_rect,
+                ptr,
+                params.tree,
+                params.current_root,
+                arc.node_id,
+                params.metric,
+                params.is_live_scanning,
+                params.tokens,
+            );
+        }
     }
 
     actions

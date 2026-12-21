@@ -17,6 +17,7 @@ pub struct RemoteDialogState {
     pub share: String,
     pub subpath: String,
     pub use_custom_creds: bool,
+    pub fast_mode: bool,
     pub username: String,
     pub password: String,
     pub recent_hosts: Vec<String>,
@@ -26,6 +27,7 @@ pub struct RemoteDialogState {
     pub shares_result: Arc<Mutex<Option<Result<Vec<RemoteShareInfo>, String>>>>,
     pub discovered_shares: Vec<RemoteShareInfo>,
     pub shares_error: Option<String>,
+    pub status_info: Option<String>,
 
     // Async domain computer browser
     pub hosts_loading: bool,
@@ -42,6 +44,7 @@ impl Default for RemoteDialogState {
             share: "C$".to_owned(),
             subpath: String::new(),
             use_custom_creds: false,
+            fast_mode: false,
             username: String::new(),
             password: String::new(),
             recent_hosts: Vec::new(),
@@ -49,6 +52,7 @@ impl Default for RemoteDialogState {
             shares_result: Arc::new(Mutex::new(None)),
             discovered_shares: Vec::new(),
             shares_error: None,
+            status_info: None,
             hosts_loading: false,
             hosts_result: Arc::new(Mutex::new(None)),
             domain_hosts: Vec::new(),
@@ -114,6 +118,7 @@ impl RemoteDialogState {
         }
         self.shares_loading = true;
         self.shares_error = None;
+        self.status_info = None;
         let creds = self.build_creds();
         let slot = Arc::clone(&self.shares_result);
         std::thread::spawn(move || {
@@ -151,8 +156,12 @@ impl RemoteDialogState {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(500.0, 420.0))
+            .default_width(520.0)
+            .max_width(560.0)
             .show(ctx, |ui| {
+                let can_submit =
+                    !sanitize_host(&self.host).is_empty() && !self.share.trim().is_empty();
+                let mut enter_submit = false;
                 ui.label(
                     egui::RichText::new(
                         "Подключение по протоколу SMB к административным дискам (C$, D$) или сетевым папкам компьютера в домене Windows.",
@@ -171,9 +180,7 @@ impl RemoteDialogState {
                             .hint_text("Например: WS-OFFICE01 или 192.168.1.45"),
                     );
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        if !sanitize_host(&self.host).is_empty() {
-                            start_target = Some(self.commit_target());
-                        }
+                        enter_submit = true;
                     }
 
                     let browse_btn = ui.add_enabled(
@@ -242,11 +249,14 @@ impl RemoteDialogState {
                 // Drive / Share selector
                 ui.label(egui::RichText::new("Диск / Шара на удалённом ПК").strong().size(12.0));
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let share_ed = ui.add(
                         egui::TextEdit::singleline(&mut self.share)
                             .desired_width(110.0)
                             .hint_text("C$"),
                     );
+                    if share_ed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter_submit = true;
+                    }
                     for quick in ["C$", "D$", "E$"] {
                         let active = self.share.eq_ignore_ascii_case(quick);
                         if ui
@@ -291,16 +301,35 @@ impl RemoteDialogState {
                 if let Some(ref err) = self.shares_error {
                     ui.label(egui::RichText::new(err).size(11.0).color(tokens.danger));
                 }
+                if let Some(ref info) = self.status_info {
+                    ui.label(egui::RichText::new(info).size(11.0).color(tokens.success));
+                }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Подпапка (необязательно):").size(12.0).color(tokens.text_secondary));
-                    ui.add(
+                    let sub_ed = ui.add(
                         egui::TextEdit::singleline(&mut self.subpath)
                             .desired_width(280.0)
                             .hint_text("Например: Users или ProgramData"),
                     );
+                    if sub_ed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        enter_submit = true;
+                    }
                 });
+
+                ui.add_space(6.0);
+                ui.checkbox(
+                    &mut self.fast_mode,
+                    "⚡ Быстрый обзор (пропустить WinSxS, DriverStore, node_modules и мелкие кэши)",
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "В 3–5× быстрее по медленной сети 100 Мбит/с. В обычном режиме крупные папки всё равно идут первыми.",
+                    )
+                    .size(10.8)
+                    .color(tokens.text_muted),
+                );
 
                 ui.add_space(8.0);
                 ui.separator();
@@ -318,20 +347,26 @@ impl RemoteDialogState {
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Логин (DOMAIN\\User):");
-                            ui.add(
+                            let u_ed = ui.add(
                                 egui::TextEdit::singleline(&mut self.username)
                                     .desired_width(270.0)
                                     .hint_text(r"CORP\Administrator"),
                             );
+                            if u_ed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                enter_submit = true;
+                            }
                             ui.end_row();
 
                             ui.label("Пароль:");
-                            ui.add(
+                            let p_ed = ui.add(
                                 egui::TextEdit::singleline(&mut self.password)
                                     .password(true)
                                     .desired_width(270.0)
                                     .hint_text("Не сохраняется на диск"),
                             );
+                            if p_ed.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                enter_submit = true;
+                            }
                             ui.end_row();
                         });
                 }
@@ -363,9 +398,8 @@ impl RemoteDialogState {
 
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let valid = !sanitize_host(&self.host).is_empty() && !self.share.trim().is_empty();
                     let go = ui.add_enabled(
-                        valid,
+                        can_submit,
                         egui::Button::new(
                             egui::RichText::new("🚀 Сканировать удалённый ПК")
                                 .strong()
@@ -374,7 +408,7 @@ impl RemoteDialogState {
                         .fill(tokens.accent)
                         .min_size(Vec2::new(200.0, 32.0)),
                     );
-                    if go.clicked() {
+                    if go.clicked() || (enter_submit && can_submit) {
                         start_target = Some(self.commit_target());
                     }
                     if ui.button("Отмена").clicked() {
@@ -390,7 +424,8 @@ impl RemoteDialogState {
                         let unc = build_unc_path(&clean_h, &self.share, "");
                         disconnect_remote(&unc);
                         disconnect_remote(&format!(r"\\{clean_h}\IPC$"));
-                        self.shares_error = Some("SMB-сессия сброшена.".to_owned());
+                        self.shares_error = None;
+                        self.status_info = Some("SMB-сессия сброшена.".to_owned());
                     }
                 });
             });
@@ -413,6 +448,7 @@ impl RemoteDialogState {
             share: self.share.trim().to_owned(),
             subpath: self.subpath.trim().to_owned(),
             credentials: self.build_creds(),
+            fast_mode: self.fast_mode,
         }
     }
 }

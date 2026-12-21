@@ -5,7 +5,7 @@ pub mod shell;
 pub mod win32_walk;
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -29,6 +29,8 @@ pub enum ScanTarget {
         share: String,
         subpath: String,
         credentials: RemoteCredentials,
+        /// Skip notorious micro-file tarpits (`WinSxS`, `DriverStore`, `node_modules`, caches) for 3-5x faster overview over slow LAN/VPN.
+        fast_mode: bool,
     },
 }
 
@@ -58,7 +60,12 @@ pub struct ScanProgress {
     pub bytes: AtomicU64,
     /// Progress in basis points (`0..=10000`, i.e. `0.00%..=100.00%`).
     pub progress_bp: AtomicU32,
+    /// Pending primary-tier (Tier 0 + Tier 1) directory tasks.
+    pub tier01_pending: AtomicUsize,
+    /// Pending deferred micro-file tarpit (Tier 2: WinSxS, node_modules, caches) directory tasks.
+    pub tier2_pending: AtomicUsize,
     pub started_at: Instant,
+    last_path_ms: AtomicU64,
     phase: Mutex<String>,
     current_path: Mutex<String>,
     live_preview: Mutex<Option<Arc<LivePreview>>>,
@@ -71,11 +78,22 @@ impl ScanProgress {
             dirs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             progress_bp: AtomicU32::new(0),
+            tier01_pending: AtomicUsize::new(0),
+            tier2_pending: AtomicUsize::new(0),
             started_at: Instant::now(),
+            last_path_ms: AtomicU64::new(0),
             phase: Mutex::new("Подготовка сканирования...".to_owned()),
             current_path: Mutex::new(String::new()),
             live_preview: Mutex::new(None),
         }
+    }
+
+    /// True when all primary user/app folders (Tier 0 & Tier 1) are complete and only deferred
+    /// micro-file caches (`WinSxS`, `DriverStore`, `node_modules`, browser caches) remain.
+    #[inline]
+    pub fn is_primary_done(&self) -> bool {
+        self.tier01_pending.load(Ordering::Acquire) == 0
+            && self.tier2_pending.load(Ordering::Acquire) > 0
     }
 
     pub fn attach_live_preview(&self, preview: Arc<LivePreview>) {
@@ -123,6 +141,21 @@ impl ScanProgress {
         g.push_str(path);
     }
 
+    /// Lock-free throttled path update (~12 Hz across all workers so UI never stalls if worker 0 is busy).
+    #[inline]
+    pub fn maybe_set_current_path(&self, path: &str) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let prev = self.last_path_ms.load(Ordering::Relaxed);
+        if now_ms.saturating_sub(prev) >= 80
+            && self
+                .last_path_ms
+                .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.set_current_path(path);
+        }
+    }
+
     pub fn phase(&self) -> String {
         self.phase.lock().clone()
     }
@@ -138,8 +171,9 @@ impl ScanProgress {
 
 pub enum ScanStatus {
     Finished(Box<DiskTree>),
+    /// User clicked Stop early: carries the full finalized partial `DiskTree` collected so far!
+    Stopped(Option<Box<DiskTree>>),
     Failed(String),
-    Cancelled,
 }
 
 /// Active background scan controller.
@@ -167,7 +201,10 @@ impl ActiveScan {
             .spawn(move || {
                 let res = execute_scan(&t_clone, sort_metric, prefer_mft, &p_clone, &c_clone);
                 let final_status = if c_clone.load(Ordering::Relaxed) {
-                    ScanStatus::Cancelled
+                    match res {
+                        Ok(tree) => ScanStatus::Stopped(Some(Box::new(tree))),
+                        Err(_) => ScanStatus::Stopped(None),
+                    }
                 } else {
                     match res {
                         Ok(tree) => ScanStatus::Finished(Box::new(tree)),
@@ -221,7 +258,7 @@ fn execute_scan(
                 }
             }
             let root = format!("{}:\\", letter.to_ascii_uppercase());
-            win32_walk::scan_win32_parallel(&root, false, sort_metric, progress, cancel)
+            win32_walk::scan_win32_parallel(&root, false, false, sort_metric, progress, cancel)
         }
         ScanTarget::LocalFolder(path) => {
             // If user selected a full drive root like `C:\`, try MFT when elevated!
@@ -240,13 +277,14 @@ fn execute_scan(
                     return Err("Сканирование отменено".to_owned());
                 }
             }
-            win32_walk::scan_win32_parallel(trimmed, false, sort_metric, progress, cancel)
+            win32_walk::scan_win32_parallel(trimmed, false, false, sort_metric, progress, cancel)
         }
         ScanTarget::RemoteDomain {
             host,
             share,
             subpath,
             credentials,
+            fast_mode,
         } => {
             let clean_host = sanitize_host(host);
             if clean_host.is_empty() {
@@ -262,7 +300,14 @@ fn execute_scan(
                 progress.set_phase("Подключение к удалённому ПК (SSO домена)...");
             }
 
-            win32_walk::scan_win32_parallel(&unc_full, true, sort_metric, progress, cancel)
+            win32_walk::scan_win32_parallel(
+                &unc_full,
+                true,
+                *fast_mode,
+                sort_metric,
+                progress,
+                cancel,
+            )
         }
     }
 }

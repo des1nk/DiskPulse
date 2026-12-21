@@ -8,7 +8,18 @@ mod viz;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
-    let initial_path = std::env::args().nth(1);
+    let mut initial_path: Option<String> = None;
+    let mut initial_fast = false;
+    for arg in std::env::args().skip(1) {
+        if arg.eq_ignore_ascii_case("--fast")
+            || arg.eq_ignore_ascii_case("-f")
+            || arg.eq_ignore_ascii_case("/fast")
+        {
+            initial_fast = true;
+        } else if initial_path.is_none() {
+            initial_path = Some(arg);
+        }
+    }
 
     let icon = build_app_icon();
     let mut viewport = egui::ViewportBuilder::default()
@@ -29,7 +40,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "DiskPulse",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::DiskPulseApp::new(cc, initial_path)))),
+        Box::new(move |cc| Ok(Box::new(ui::DiskPulseApp::new(cc, initial_path, initial_fast)))),
     )
 }
 

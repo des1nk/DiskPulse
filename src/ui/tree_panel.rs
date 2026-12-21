@@ -5,7 +5,7 @@ use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, Sense, Vec2};
 use crate::model::{format_bytes_short, DiskTree, SizeMetric};
 use crate::viz::{category_color, with_alpha, ThemeTokens};
 
-use super::treemap_view::{elide_text, show_node_context_menu, CanvasAction};
+use super::treemap_view::{elide_text, CanvasAction};
 
 struct FlatRow {
     node_id: u32,
@@ -25,7 +25,6 @@ pub fn show_tree_panel(
     selected_node: Option<u32>,
     hovered_node: Option<u32>,
     search_query: &str,
-    is_live_scanning: bool,
     tokens: &ThemeTokens,
 ) -> Vec<CanvasAction> {
     let mut actions = Vec::new();
@@ -131,9 +130,14 @@ pub fn show_tree_panel(
                     if resp.double_clicked() {
                         actions.push(CanvasAction::RevealInExplorer(nid));
                     }
-                    resp.context_menu(|ui| {
-                        show_node_context_menu(ui, tree, nid, is_live_scanning, &mut actions);
-                    });
+                    if resp.secondary_clicked() {
+                        let pos = resp.interact_pointer_pos().unwrap_or_else(|| rect.center());
+                        actions.push(CanvasAction::OpenContextMenu {
+                            node_id: Some(nid),
+                            pos,
+                            allow_jump_to_map: false,
+                        });
+                    }
                 }
             });
         return actions;
@@ -252,8 +256,16 @@ pub fn show_tree_panel(
                 x += 12.0;
 
                 // Right-aligned size + percentage
-                let size_str = format_bytes_short(sz);
-                let pct_str = format!("{:.0}%", share * 100.0);
+                let size_str = if node.is_skipped_fast() {
+                    "⚡ кэш".to_owned()
+                } else {
+                    format_bytes_short(sz)
+                };
+                let pct_str = if node.is_skipped_fast() {
+                    "—".to_owned()
+                } else {
+                    format!("{:.0}%", share * 100.0)
+                };
                 let right_reserved = 94.0;
                 let max_name_w = (rect.max.x - right_reserved - x).max(24.0);
                 let label = elide_text(name, max_name_w, 12.0);
@@ -265,6 +277,8 @@ pub fn show_tree_panel(
                     FontId::proportional(12.0),
                     if node.is_access_denied() {
                         tokens.warning
+                    } else if node.is_skipped_fast() {
+                        tokens.text_muted
                     } else {
                         tokens.text_primary
                     },
@@ -275,7 +289,11 @@ pub fn show_tree_panel(
                     Align2::RIGHT_CENTER,
                     size_str,
                     FontId::monospace(11.0),
-                    tokens.text_primary,
+                    if node.is_skipped_fast() {
+                        tokens.accent
+                    } else {
+                        tokens.text_primary
+                    },
                 );
                 painter.text(
                     Pos2::new(rect.max.x - 6.0, rect.center().y),
@@ -312,9 +330,14 @@ pub fn show_tree_panel(
                     }
                 }
 
-                resp.context_menu(|ui| {
-                    show_node_context_menu(ui, tree, row.node_id, is_live_scanning, &mut actions);
-                });
+                if resp.secondary_clicked() {
+                    let pos = resp.interact_pointer_pos().unwrap_or_else(|| rect.center());
+                    actions.push(CanvasAction::OpenContextMenu {
+                        node_id: Some(row.node_id),
+                        pos,
+                        allow_jump_to_map: false,
+                    });
+                }
             }
         });
 

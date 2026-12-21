@@ -234,14 +234,32 @@ fn build_group_icon(icons: &[(u32, Vec<u8>)]) -> Vec<u8> {
 
 /// Build standard Windows `VS_VERSIONINFO` binary block for Explorer File Properties.
 fn build_version_info() -> Vec<u8> {
+    let major: u32 = env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let minor: u32 = env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let patch: u32 = env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    let pkg_ver = env::var("CARGO_PKG_VERSION")
+        .unwrap_or_else(|_| format!("{major}.{minor}.{patch}"));
+    let file_ver_str = format!("{major}.{minor}.{patch}.0");
+    let ver_ms: u32 = ((major & 0xFFFF) << 16) | (minor & 0xFFFF);
+    let ver_ls: u32 = (patch & 0xFFFF) << 16;
+
     // VS_FIXEDFILEINFO (52 bytes)
     let mut fixed = Vec::with_capacity(52);
     fixed.extend_from_slice(&0xFEEF_04BDu32.to_le_bytes()); // dwSignature
     fixed.extend_from_slice(&0x0001_0000u32.to_le_bytes()); // dwStrucVersion
-    fixed.extend_from_slice(&0x0000_0002u32.to_le_bytes()); // dwFileVersionMS (0.2)
-    fixed.extend_from_slice(&0x0000_0000u32.to_le_bytes()); // dwFileVersionLS (0.0)
-    fixed.extend_from_slice(&0x0000_0002u32.to_le_bytes()); // dwProductVersionMS (0.2)
-    fixed.extend_from_slice(&0x0000_0000u32.to_le_bytes()); // dwProductVersionLS (0.0)
+    fixed.extend_from_slice(&ver_ms.to_le_bytes()); // dwFileVersionMS
+    fixed.extend_from_slice(&ver_ls.to_le_bytes()); // dwFileVersionLS
+    fixed.extend_from_slice(&ver_ms.to_le_bytes()); // dwProductVersionMS
+    fixed.extend_from_slice(&ver_ls.to_le_bytes()); // dwProductVersionLS
     fixed.extend_from_slice(&0x3Fu32.to_le_bytes()); // dwFileFlagsMask
     fixed.extend_from_slice(&0u32.to_le_bytes()); // dwFileFlags
     fixed.extend_from_slice(&0x0004_0004u32.to_le_bytes()); // dwFileOS = VOS_NT_WINDOWS32
@@ -253,12 +271,12 @@ fn build_version_info() -> Vec<u8> {
     let entries = [
         ("CompanyName", "DiskPulse"),
         ("FileDescription", "DiskPulse — Портативный анализатор дискового пространства"),
-        ("FileVersion", "0.2.0.0"),
+        ("FileVersion", file_ver_str.as_str()),
         ("InternalName", "DiskPulse"),
         ("LegalCopyright", "MIT License © 2026 des1nk"),
         ("OriginalFilename", "DiskPulse.exe"),
         ("ProductName", "DiskPulse"),
-        ("ProductVersion", "0.2.0"),
+        ("ProductVersion", pkg_ver.as_str()),
     ];
 
     let mut string_children = Vec::new();

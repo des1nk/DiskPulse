@@ -34,16 +34,11 @@ pub struct SunburstCache {
     key: Option<SunburstKey>,
     pub arcs: Vec<SunburstArc>,
     pub hub_radius: f32,
-    pub context_target: Option<u32>,
 }
 
 impl SunburstCache {
     pub fn invalidate(&mut self) {
         self.key = None;
-    }
-
-    pub fn clear_context_target(&mut self) {
-        self.context_target = None;
     }
 
     #[allow(clippy::too_many_arguments)]

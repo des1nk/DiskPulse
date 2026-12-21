@@ -5,7 +5,7 @@ use crate::model::{
 };
 use crate::viz::{category_color, with_alpha, ThemeTokens};
 
-use super::treemap_view::{elide_text, show_node_context_menu, CanvasAction};
+use super::treemap_view::{elide_text, CanvasAction};
 
 /// Render the interactive file-category breakdown bar + clickable filter chips.
 pub fn show_category_strip(
@@ -143,7 +143,6 @@ pub fn show_category_strip(
 }
 
 /// Full-canvas analytics view: Top 150 Largest Files + Top Extensions table.
-/// Returns `(actions, jump_to_treemap)`.
 pub fn show_top_files_view(
     ui: &mut egui::Ui,
     tree: &DiskTree,
@@ -152,9 +151,8 @@ pub fn show_top_files_view(
     search_query: &str,
     is_live_scanning: bool,
     tokens: &ThemeTokens,
-) -> (Vec<CanvasAction>, bool) {
+) -> Vec<CanvasAction> {
     let mut actions = Vec::new();
-    let mut jump_to_map = false;
     let q = search_query.trim().to_ascii_lowercase();
 
     let total_w = ui.available_width();
@@ -314,28 +312,14 @@ pub fn show_top_files_view(
                             if resp.double_clicked() {
                                 actions.push(CanvasAction::RevealInExplorer(nid));
                             }
-                            resp.context_menu(|ui| {
-                                if ui.button("⊞ Показать на карте плиток").clicked() {
-                                    let parent = node.parent;
-                                    if parent != crate::model::NONE {
-                                        actions.push(CanvasAction::DrillDown {
-                                            node_id: parent,
-                                            origin_rect: None,
-                                        });
-                                    }
-                                    actions.push(CanvasAction::Select(nid));
-                                    jump_to_map = true;
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                show_node_context_menu(
-                                    ui,
-                                    tree,
-                                    nid,
-                                    is_live_scanning,
-                                    &mut actions,
-                                );
-                            });
+                            if resp.secondary_clicked() {
+                                let pos = resp.interact_pointer_pos().unwrap_or_else(|| rect.center());
+                                actions.push(CanvasAction::OpenContextMenu {
+                                    node_id: Some(nid),
+                                    pos,
+                                    allow_jump_to_map: true,
+                                });
+                            }
                         }
                     });
             },
@@ -437,5 +421,5 @@ pub fn show_top_files_view(
         );
     });
 
-    (actions, jump_to_map)
+    actions
 }

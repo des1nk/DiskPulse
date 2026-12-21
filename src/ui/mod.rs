@@ -31,7 +31,10 @@ use analytics_bar::{show_category_strip, show_top_files_view};
 use remote_modal::RemoteDialogState;
 use sunburst_view::{show_sunburst_canvas, SunburstViewParams};
 use tree_panel::show_tree_panel;
-use treemap_view::{show_treemap_canvas, CanvasAction, TreemapViewParams};
+use treemap_view::{
+    show_custom_context_menu, show_treemap_canvas, CanvasAction, ContextMenuState,
+    TreemapViewParams,
+};
 use widgets::{
     depth_pill_button, drive_pill_button, vector_icon_button, VectorIcon, BAR_BTN_H,
 };
@@ -94,14 +97,20 @@ pub struct DiskPulseApp {
     hover_tracker: HoverTracker,
     live_morph: LiveTileMorph,
 
-    // Modals & transient feedback
+    // Modals, custom context menu & transient feedback
     remote_dialog: RemoteDialogState,
+    context_menu: Option<ContextMenuState>,
+    context_menu_seq: u64,
     pending_delete_node: Option<u32>,
     toast: Option<Toast>,
 }
 
 impl DiskPulseApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<String>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_path: Option<String>,
+        initial_fast: bool,
+    ) -> Self {
         fonts::configure_fonts(&cc.egui_ctx);
         let theme_mode = ThemeMode::Dark;
         let tokens = ThemeTokens::from_mode(theme_mode);
@@ -146,11 +155,13 @@ impl DiskPulseApp {
             hover_tracker: HoverTracker::default(),
             live_morph: LiveTileMorph::default(),
             remote_dialog: RemoteDialogState::default(),
+            context_menu: None,
+            context_menu_seq: 0,
             pending_delete_node: None,
             toast: None,
         };
 
-        // Support launching directly with a target path (e.g. after UAC elevation relaunch!)
+        // Support launching directly with a target path (e.g. CLI or after UAC elevation relaunch!)
         if let Some(p) = initial_path {
             let trimmed = p.trim();
             if trimmed.starts_with(r"\\") {
@@ -163,6 +174,7 @@ impl DiskPulseApp {
                         share: share.to_owned(),
                         subpath,
                         credentials: Default::default(),
+                        fast_mode: initial_fast,
                     });
                 }
             } else if trimmed.len() <= 3 && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
@@ -207,23 +219,19 @@ impl DiskPulseApp {
         self.search_query.clear();
         self.zoom_transition = None;
         self.live_morph.reset();
+        self.context_menu = None;
         self.treemap_cache.invalidate();
-        self.treemap_cache.clear_context_target();
         self.sunburst_cache.invalidate();
-        self.sunburst_cache.clear_context_target();
     }
 
     fn apply_live_snapshot(&mut self, snap: LiveSnapshot) {
         let sel_source = self
             .selected_node
             .and_then(|id| self.live_snap_to_source.get(id as usize).copied());
-        let tm_ctx_source = self
-            .treemap_cache
-            .context_target
-            .and_then(|id| self.live_snap_to_source.get(id as usize).copied());
-        let sb_ctx_source = self
-            .sunburst_cache
-            .context_target
+        let ctx_source = self
+            .context_menu
+            .as_ref()
+            .and_then(|m| m.node_id)
             .and_then(|id| self.live_snap_to_source.get(id as usize).copied());
 
         let mut source_to_snap =
@@ -240,10 +248,11 @@ impl DiskPulseApp {
 
         self.selected_node = sel_source.and_then(|s| source_to_snap.get(&s).copied());
         self.hovered_node = None;
-        self.treemap_cache.context_target =
-            tm_ctx_source.and_then(|s| source_to_snap.get(&s).copied());
-        self.sunburst_cache.context_target =
-            sb_ctx_source.and_then(|s| source_to_snap.get(&s).copied());
+        if let Some(ref mut menu) = self.context_menu {
+            if menu.node_id.is_some() {
+                menu.node_id = ctx_source.and_then(|s| source_to_snap.get(&s).copied());
+            }
+        }
         self.expanded_tree_nodes = self
             .live_expanded_sources
             .iter()
@@ -302,9 +311,8 @@ impl DiskPulseApp {
                 self.expanded_tree_nodes.clear();
                 self.selected_node = None;
                 self.hovered_node = None;
+                self.context_menu = None;
                 self.live_morph.reset();
-                self.treemap_cache.clear_context_target();
-                self.sunburst_cache.clear_context_target();
                 self.refresh_live_snapshot_now();
                 return;
             }
@@ -317,12 +325,11 @@ impl DiskPulseApp {
         self.current_root = target_id;
         self.selected_node = None;
         self.hovered_node = None;
+        self.context_menu = None;
         self.expanded_tree_nodes.clear();
         self.live_morph.reset();
         self.treemap_cache.invalidate();
-        self.treemap_cache.clear_context_target();
         self.sunburst_cache.invalidate();
-        self.sunburst_cache.clear_context_target();
     }
 
     fn go_up(&mut self) {
@@ -349,11 +356,10 @@ impl DiskPulseApp {
                 self.expanded_tree_nodes.clear();
                 self.selected_node = None;
                 self.hovered_node = None;
+                self.context_menu = None;
                 self.zoom_transition =
                     Some(ZoomTransition::start(Rect::NOTHING, ZoomDirection::Out));
                 self.live_morph.reset();
-                self.treemap_cache.clear_context_target();
-                self.sunburst_cache.clear_context_target();
                 self.refresh_live_snapshot_now();
             } else {
                 self.go_up();
@@ -377,9 +383,8 @@ impl DiskPulseApp {
                 self.expanded_tree_nodes.clear();
                 self.selected_node = None;
                 self.hovered_node = None;
+                self.context_menu = None;
                 self.live_morph.reset();
-                self.treemap_cache.clear_context_target();
-                self.sunburst_cache.clear_context_target();
                 self.refresh_live_snapshot_now();
             }
             return;
@@ -405,6 +410,37 @@ impl DiskPulseApp {
                 }
                 CanvasAction::Hover(opt) => {
                     self.hovered_node = opt;
+                }
+                CanvasAction::OpenContextMenu {
+                    node_id,
+                    pos,
+                    allow_jump_to_map,
+                } => {
+                    self.context_menu_seq = self.context_menu_seq.wrapping_add(1);
+                    self.context_menu = Some(ContextMenuState {
+                        pos,
+                        node_id,
+                        allow_jump_to_map,
+                        open_seq: self.context_menu_seq,
+                        opened_frame: ctx.cumulative_pass_nr(),
+                    });
+                }
+                CanvasAction::JumpToMap(nid) => {
+                    let target_dir = self.tree.as_ref().and_then(|tree| {
+                        let node = tree.nodes.get(nid as usize)?;
+                        if node.is_dir() {
+                            Some(nid)
+                        } else if node.parent != NONE {
+                            Some(node.parent)
+                        } else {
+                            Some(0)
+                        }
+                    });
+                    if let Some(dir_id) = target_dir {
+                        self.navigate_to(dir_id, None, true);
+                    }
+                    self.selected_node = Some(nid);
+                    self.view_mode = ViewMode::Treemap;
                 }
                 CanvasAction::RevealInExplorer(nid) => {
                     if let Some(ref tree) = self.tree {
@@ -511,7 +547,8 @@ impl DiskPulseApp {
                     .stroke(Stroke::new(1.0_f32, tokens.border)),
             )
             .show(ctx, |ui| {
-                let compact = ui.available_width() < 1100.0;
+                let compact = ui.available_width() < 1100.0
+                    || (self.drives.len() > 3 && ui.available_width() < 1180.0);
                 egui::Sides::new().show(
                     ui,
                     |ui| {
@@ -770,18 +807,25 @@ impl DiskPulseApp {
         let cur_path = scan.progress.current_path();
         let target_label = scan.target.display_label();
         let is_remote = scan.target.is_remote();
+        let primary_done = scan.progress.is_primary_done();
         let mut cancel_clicked = false;
+
+        let bar_accent = if primary_done {
+            tokens.success
+        } else {
+            tokens.accent
+        };
 
         egui::TopBottomPanel::top("diskpulse_scan_bar")
             .frame(
                 egui::Frame::new()
                     .fill(tokens.bg_card)
                     .inner_margin(egui::Margin::symmetric(12, 6))
-                    .stroke(Stroke::new(1.0_f32, tokens.accent)),
+                    .stroke(Stroke::new(1.0_f32, bar_accent)),
             )
             .show(ctx, |ui| {
                 let total_w = ui.available_width();
-                let right_reserved = 155.0_f32;
+                let right_reserved = if primary_done { 188.0_f32 } else { 155.0_f32 };
                 ui.horizontal(|ui| {
                     // Left live stats cleanly clipped so they NEVER touch the Stop button!
                     ui.allocate_ui_with_layout(
@@ -789,15 +833,18 @@ impl DiskPulseApp {
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.set_clip_rect(ui.max_rect());
+                            let lead_text = if primary_done {
+                                format!("✓ Основные папки готовы ({target_label}) • кэши:")
+                            } else if is_remote {
+                                format!("🌐 Live: {target_label}")
+                            } else {
+                                format!("⚡ Live: {target_label}")
+                            };
                             ui.label(
-                                egui::RichText::new(if is_remote {
-                                    format!("🌐 Live: {target_label}")
-                                } else {
-                                    format!("⚡ Live: {target_label}")
-                                })
-                                .strong()
-                                .size(12.0)
-                                .color(tokens.accent),
+                                egui::RichText::new(lead_text)
+                                    .strong()
+                                    .size(12.0)
+                                    .color(bar_accent),
                             );
                             ui.separator();
                             ui.label(
@@ -824,18 +871,32 @@ impl DiskPulseApp {
                         },
                     );
 
-                    // Right timer + Stop button strictly anchored to far right
+                    // Right timer + Stop/Finish button strictly anchored to far right
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (btn_lbl, btn_fill, btn_tip) = if primary_done {
+                            (
+                                "✓ Завершить",
+                                tokens.success,
+                                "Все основные папки (Users, Program Files, данные) уже просканированы!\nСейчас обходятся только мелкие кэши (WinSxS, node_modules, кэши браузеров).\nНажмите, чтобы сразу зафиксировать полную карту без ожидания.",
+                            )
+                        } else {
+                            (
+                                "■ Стоп",
+                                tokens.danger,
+                                "Остановить сканирование и сохранить все уже собранные папки на карте",
+                            )
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("■ Стоп")
+                                    egui::RichText::new(btn_lbl)
                                         .size(11.5)
                                         .strong()
                                         .color(Color32::WHITE),
                                 )
-                                .fill(tokens.danger),
+                                .fill(btn_fill),
                             )
+                            .on_hover_text(btn_tip)
                             .clicked()
                         {
                             cancel_clicked = true;
@@ -865,7 +926,7 @@ impl DiskPulseApp {
                         p_rect.min,
                         Pos2::new(p_rect.min.x + fill_w, p_rect.max.y),
                     );
-                    pp.rect_filled(fill_rect, CornerRadius::same(2), tokens.accent);
+                    pp.rect_filled(fill_rect, CornerRadius::same(2), bar_accent);
                     let shimmer_x = p_rect.min.x + ((t * 1.25).fract() * fill_w);
                     let shimmer_rect = Rect::from_min_max(
                         Pos2::new((shimmer_x - 36.0).max(fill_rect.min.x), p_rect.min.y),
@@ -885,7 +946,7 @@ impl DiskPulseApp {
                             Vec2::new(wave_w, p_rect.height()),
                         ),
                         CornerRadius::same(2),
-                        tokens.accent,
+                        bar_accent,
                     );
                 }
             });
@@ -922,7 +983,7 @@ impl DiskPulseApp {
                 let can_show_free_toggle = tree.is_volume_root
                     && self.current_root == 0
                     && matches!(self.view_mode, ViewMode::Treemap | ViewMode::Sunburst);
-                let mut right_w: f32 = 175.0;
+                let mut right_w: f32 = 195.0;
                 if self.view_mode == ViewMode::Treemap {
                     right_w += 150.0;
                 }
@@ -1485,6 +1546,21 @@ impl DiskPulseApp {
                                         );
                                     }
 
+                                    if tree.skipped_fast_count > 0 {
+                                        ui.separator();
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "⚡ Пропущено кэшей: {}",
+                                                tree.skipped_fast_count
+                                            ))
+                                            .size(11.0)
+                                            .color(tokens.accent),
+                                        )
+                                        .on_hover_text(
+                                            "Включён режим «Быстрый обзор»: системные и мелкие кэш-папки (WinSxS, DriverStore, node_modules, кэши браузеров) пропущены для максимальной скорости по сети.",
+                                        );
+                                    }
+
                                     if tree.access_denied_count > 0 {
                                         ui.separator();
                                         ui.label(
@@ -1761,11 +1837,10 @@ impl eframe::App for DiskPulseApp {
                         self.forward_stack = restored_fwd;
                         self.selected_node = None;
                         self.hovered_node = None;
+                        self.context_menu = None;
                         self.expanded_tree_nodes.clear();
                         self.treemap_cache.invalidate();
-                        self.treemap_cache.clear_context_target();
                         self.sunburst_cache.invalidate();
-                        self.sunburst_cache.clear_context_target();
                         self.notify(
                             format!(
                                 "Готово за {dur:.2} с ({} файлов • {engine})",
@@ -1781,11 +1856,84 @@ impl eframe::App for DiskPulseApp {
                         self.live_back_sources.clear();
                         self.live_forward_sources.clear();
                         self.live_expanded_sources.clear();
-                        self.treemap_cache.clear_context_target();
-                        self.sunburst_cache.clear_context_target();
+                        self.context_menu = None;
                         self.notify(err, true);
                     }
-                    ScanStatus::Cancelled => {
+                    ScanStatus::Stopped(Some(partial_tree)) => {
+                        // Full finalized partial DiskTree collected up to Stop!
+                        let prev_chain = self
+                            .tree
+                            .as_ref()
+                            .map(|t| t.name_chain(self.current_root))
+                            .unwrap_or_default();
+
+                        let dur = partial_tree.scan_duration_secs;
+                        let files = partial_tree.nodes[0].file_count;
+
+                        let restored_root = if self.live_focus_source != 0
+                            && (self.live_focus_source as usize) < partial_tree.nodes.len()
+                            && partial_tree.nodes[self.live_focus_source as usize].is_dir()
+                            && prev_chain
+                                .last()
+                                .map(|nm| {
+                                    partial_tree
+                                        .node_name(self.live_focus_source)
+                                        .eq_ignore_ascii_case(nm)
+                                })
+                                .unwrap_or(true)
+                        {
+                            self.live_focus_source
+                        } else {
+                            partial_tree.find_node_by_chain(&prev_chain)
+                        };
+
+                        let restored_back: Vec<u32> = self
+                            .live_back_sources
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                (id as usize) < partial_tree.nodes.len()
+                                    && partial_tree.nodes[id as usize].is_dir()
+                                    && id != restored_root
+                            })
+                            .collect();
+                        let restored_fwd: Vec<u32> = self
+                            .live_forward_sources
+                            .iter()
+                            .copied()
+                            .filter(|&id| {
+                                (id as usize) < partial_tree.nodes.len()
+                                    && partial_tree.nodes[id as usize].is_dir()
+                                    && id != restored_root
+                            })
+                            .collect();
+
+                        self.live_snap_to_source.clear();
+                        self.live_focus_source = 0;
+                        self.live_back_sources.clear();
+                        self.live_forward_sources.clear();
+                        self.live_expanded_sources.clear();
+
+                        self.tree = Some(partial_tree);
+                        self.tree_generation += 1;
+                        self.current_root = restored_root;
+                        self.back_stack = restored_back;
+                        self.forward_stack = restored_fwd;
+                        self.selected_node = None;
+                        self.hovered_node = None;
+                        self.context_menu = None;
+                        self.expanded_tree_nodes.clear();
+                        self.treemap_cache.invalidate();
+                        self.sunburst_cache.invalidate();
+                        self.notify(
+                            format!(
+                                "Остановлено — сохранено {} файлов ({dur:.1} с)",
+                                format_count(files as u64)
+                            ),
+                            false,
+                        );
+                    }
+                    ScanStatus::Stopped(None) => {
                         // Remap live history into static snapshot IDs so Back/Forward keep working
                         let mut source_to_snap = rustc_hash::FxHashMap::default();
                         for (snap_id, &src_id) in self.live_snap_to_source.iter().enumerate() {
@@ -1813,6 +1961,7 @@ impl eframe::App for DiskPulseApp {
                         self.live_back_sources.clear();
                         self.live_forward_sources.clear();
                         self.live_expanded_sources.clear();
+                        self.context_menu = None;
                         self.treemap_cache.invalidate();
                         self.sunburst_cache.invalidate();
                         self.notify("Сканирование остановлено (показаны собранные данные)", false);
@@ -1856,10 +2005,14 @@ impl eframe::App for DiskPulseApp {
                     self.start_scan(t);
                 }
             } else if esc {
-                self.filter_category = None;
-                self.search_query.clear();
-                self.remote_dialog.open = false;
-                self.pending_delete_node = None;
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                } else {
+                    self.filter_category = None;
+                    self.search_query.clear();
+                    self.remote_dialog.open = false;
+                    self.pending_delete_node = None;
+                }
             }
         }
 
@@ -1901,7 +2054,6 @@ impl eframe::App for DiskPulseApp {
                         self.selected_node,
                         self.hovered_node,
                         &self.search_query,
-                        self.is_live_preview,
                         &tokens,
                     );
                     collected_actions.extend(acts);
@@ -1922,7 +2074,7 @@ impl eframe::App for DiskPulseApp {
 
         // Main Visualization Canvas
         let mut needs_motion_repaint = false;
-        let mut jump_to_treemap = false;
+        let was_context_menu_open = self.context_menu.is_some();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1975,6 +2127,7 @@ impl eframe::App for DiskPulseApp {
                                 search_query: &self.search_query,
                                 show_free_space: self.show_free_space,
                                 is_live_scanning: self.is_live_preview,
+                                suppress_tooltip: was_context_menu_open,
                                 stable_ids,
                             };
                             let (acts, animating) = show_treemap_canvas(
@@ -2001,13 +2154,14 @@ impl eframe::App for DiskPulseApp {
                                 search_query: &self.search_query,
                                 show_free_space: self.show_free_space,
                                 is_live_scanning: self.is_live_preview,
+                                suppress_tooltip: was_context_menu_open,
                                 stable_ids,
                             };
                             let acts = show_sunburst_canvas(ui, &mut self.sunburst_cache, &params);
                             collected_actions.extend(acts);
                         }
                         ViewMode::TopFiles => {
-                            let (acts, jump) = show_top_files_view(
+                            let acts = show_top_files_view(
                                 ui,
                                 tree_ref,
                                 self.size_metric,
@@ -2017,18 +2171,38 @@ impl eframe::App for DiskPulseApp {
                                 &tokens,
                             );
                             collected_actions.extend(acts);
-                            jump_to_treemap = jump;
                         }
                     }
                 }
             });
 
+        // If a context menu was already open, ignore accidental background DrillDown on a dismiss click
+        if was_context_menu_open {
+            collected_actions.retain(|a| !matches!(a, CanvasAction::DrillDown { .. }));
+        }
         self.handle_actions(ctx, collected_actions);
+
+        // Render self-contained pixel-exact vertical context menu on top of canvas (21:9 safe!)
+        if let (Some(menu), Some(tree_ref)) = (self.context_menu.clone(), self.tree.as_ref()) {
+            let (menu_actions, should_close) = show_custom_context_menu(
+                ctx,
+                &menu,
+                tree_ref,
+                self.current_root,
+                self.size_metric,
+                self.is_live_preview,
+                &tokens,
+            );
+            if should_close {
+                self.context_menu = None;
+            }
+            if !menu_actions.is_empty() {
+                self.handle_actions(ctx, menu_actions);
+            }
+        }
+
         if live_expanded_grew && !self.live_expanded_sources.is_empty() {
             self.refresh_live_snapshot_now();
-        }
-        if jump_to_treemap {
-            self.view_mode = ViewMode::Treemap;
         }
 
         // Remote Domain PC Modal

@@ -12,18 +12,35 @@ use crate::viz::{
     LiveTileMorph, ThemeMode, ThemeTokens, TreemapCache, ZoomTransition,
 };
 
-/// User actions triggered by interacting with the Treemap or Sunburst canvas.
+/// User actions triggered by interacting with the Treemap, Sunburst, Tree, or Top Files views.
 #[derive(Clone, Debug)]
 pub enum CanvasAction {
     DrillDown { node_id: u32, origin_rect: Option<Rect> },
     GoUp,
     Select(u32),
     Hover(Option<u32>),
+    OpenContextMenu {
+        node_id: Option<u32>,
+        pos: Pos2,
+        allow_jump_to_map: bool,
+    },
+    JumpToMap(u32),
     RevealInExplorer(u32),
     OpenTerminal(u32),
     CopyPath(u32),
     ShowProperties(u32),
     RequestDelete(u32),
+}
+
+/// Self-contained, pixel-exact vertical context menu state (immune to egui `AreaState` stale-size
+/// and ultrawide 21:9 wrapping bugs).
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub pos: Pos2,
+    pub node_id: Option<u32>,
+    pub allow_jump_to_map: bool,
+    pub open_seq: u64,
+    pub opened_frame: u64,
 }
 
 pub struct TreemapViewParams<'a> {
@@ -39,6 +56,7 @@ pub struct TreemapViewParams<'a> {
     pub search_query: &'a str,
     pub show_free_space: bool,
     pub is_live_scanning: bool,
+    pub suppress_tooltip: bool,
     pub stable_ids: Option<&'a [u32]>,
 }
 
@@ -180,29 +198,40 @@ pub fn show_treemap_canvas(
         }
     }
 
-    // Context menu on right click (NEVER call response methods inside ui.memory_mut -> deadlock!)
+    // Right click opens our dedicated vertical ContextMenuState (never stale AreaState or 21:9 wrap!)
     if response.secondary_clicked() {
-        cache.context_target = response
+        let pos = response
             .interact_pointer_pos()
-            .and_then(&hit_tile_at)
+            .or(pointer_pos)
+            .unwrap_or_else(|| canvas_rect.center());
+        let hit = hit_tile_at(pos).or_else(|| {
+            // 4px tolerance fallback so right-clicking a 2px gap between tiles still targets the tile
+            cache
+                .tiles
+                .iter()
+                .rev()
+                .find(|t| {
+                    let r = if params.is_live_scanning && active_zoom.is_none() {
+                        live_morph.visual_rect(t.stable_id, t.rect)
+                    } else {
+                        t.rect
+                    };
+                    r.expand(4.0).contains(pos)
+                })
+                .copied()
+        });
+        let target = hit
             .map(|t| t.node_id)
-            .filter(|&id| !is_virtual_node(id));
-    }
-    let context_target_id = cache
-        .context_target
-        .filter(|&id| (id as usize) < params.tree.nodes.len());
-    let tiles = &cache.tiles;
-
-    response.context_menu(|ui| {
-        if let Some(nid) = context_target_id {
-            show_node_context_menu(ui, params.tree, nid, params.is_live_scanning, &mut actions);
-        } else if params.current_root != 0 {
-            if ui.button("⬆ Подняться на уровень выше").clicked() {
-                actions.push(CanvasAction::GoUp);
-                ui.close_menu();
-            }
+            .filter(|&id| !is_virtual_node(id) && (id as usize) < params.tree.nodes.len());
+        if target.is_some() || params.current_root != 0 {
+            actions.push(CanvasAction::OpenContextMenu {
+                node_id: target,
+                pos,
+                allow_jump_to_map: false,
+            });
         }
-    });
+    }
+    let tiles = &cache.tiles;
 
     // Paint canvas background
     let painter = ui.painter_at(canvas_rect);
@@ -513,20 +542,22 @@ pub fn show_treemap_canvas(
         }
     }
 
-    // Rich floating glass tooltip on hovered tile
-    if let (Some(tile), Some(ptr)) = (hovered_tile, pointer_pos) {
-        if active_zoom.is_none() {
-            paint_rich_tooltip(
-                ui,
-                canvas_rect,
-                ptr,
-                params.tree,
-                params.current_root,
-                tile.node_id,
-                params.metric,
-                params.is_live_scanning,
-                params.tokens,
-            );
+    // Rich floating glass tooltip on hovered tile (suppressed while context menu is open!)
+    if !params.suppress_tooltip {
+        if let (Some(tile), Some(ptr)) = (hovered_tile, pointer_pos) {
+            if active_zoom.is_none() {
+                paint_rich_tooltip(
+                    ui,
+                    canvas_rect,
+                    ptr,
+                    params.tree,
+                    params.current_root,
+                    tile.node_id,
+                    params.metric,
+                    params.is_live_scanning,
+                    params.tokens,
+                );
+            }
         }
     }
 
@@ -676,24 +707,34 @@ pub fn paint_rich_tooltip(
     );
 
     if node.is_dir() {
-        painter.text(
-            Pos2::new(card_rect.min.x + pad, div_y + 50.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "{} файлов • {} подпапок",
-                format_count(node.file_count as u64),
-                format_count(node.dir_count as u64)
-            ),
-            FontId::proportional(11.0),
-            tokens.text_muted,
-        );
-        painter.text(
-            Pos2::new(card_rect.max.x - pad, div_y + 50.0),
-            Align2::RIGHT_CENTER,
-            "Клик — открыть",
-            FontId::proportional(10.5),
-            tokens.success,
-        );
+        if node.is_skipped_fast() {
+            painter.text(
+                Pos2::new(card_rect.min.x + pad, div_y + 50.0),
+                Align2::LEFT_CENTER,
+                "⚡ Пропущено в режиме «Быстрый обзор»",
+                FontId::proportional(11.0),
+                tokens.accent,
+            );
+        } else {
+            painter.text(
+                Pos2::new(card_rect.min.x + pad, div_y + 50.0),
+                Align2::LEFT_CENTER,
+                format!(
+                    "{} файлов • {} подпапок",
+                    format_count(node.file_count as u64),
+                    format_count(node.dir_count as u64)
+                ),
+                FontId::proportional(11.0),
+                tokens.text_muted,
+            );
+            painter.text(
+                Pos2::new(card_rect.max.x - pad, div_y + 50.0),
+                Align2::RIGHT_CENTER,
+                "Клик — открыть",
+                FontId::proportional(10.5),
+                tokens.success,
+            );
+        }
     } else {
         painter.text(
             Pos2::new(card_rect.min.x + pad, div_y + 49.0),
@@ -705,59 +746,232 @@ pub fn paint_rich_tooltip(
     }
 }
 
-/// Shared right-click context menu for Treemap, Sunburst, and Tree Table items.
-pub fn show_node_context_menu(
-    ui: &mut egui::Ui,
+/// Render our dedicated, strictly vertical, pixel-exact context menu popup.
+/// Uses a fresh Area ID per open and fixed-width vertical rows so it NEVER collapses into a
+/// horizontal strip, wraps oddly, or inherits stale `AreaState` on ultrawide 21:9 monitors!
+/// Returns `(actions, should_close)`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_custom_context_menu(
+    ctx: &egui::Context,
+    menu: &ContextMenuState,
     tree: &DiskTree,
-    node_id: u32,
+    current_root: u32,
+    metric: SizeMetric,
     is_live_scanning: bool,
-    actions: &mut Vec<CanvasAction>,
-) {
-    if (node_id as usize) >= tree.nodes.len() {
-        return;
-    }
-    let node = &tree.nodes[node_id as usize];
-    let name = tree.node_name(node_id);
-    ui.label(
-        egui::RichText::new(elide_text(name, 200.0, 12.0))
-            .strong()
-            .size(12.0),
-    );
-    ui.separator();
+    tokens: &ThemeTokens,
+) -> (Vec<CanvasAction>, bool) {
+    let mut actions = Vec::new();
+    let mut close = false;
 
-    if node.is_dir() && ui.button("🔍 Детализировать папку").clicked() {
-        actions.push(CanvasAction::DrillDown {
-            node_id,
-            origin_rect: None,
+    let target_node = menu
+        .node_id
+        .filter(|&id| (id as usize) < tree.nodes.len());
+
+    if target_node.is_none() && current_root == 0 {
+        return (actions, true);
+    }
+
+    const MENU_W: f32 = 248.0;
+    const ROW_H: f32 = 28.0;
+    let exact_h: f32 = if let Some(nid) = target_node {
+        let node = &tree.nodes[nid as usize];
+        let mut btns = 4usize; // Explorer + Terminal + Copy + Properties
+        if menu.allow_jump_to_map {
+            btns += 1;
+        }
+        if node.is_dir() {
+            btns += 1;
+        }
+        let show_del = !is_live_scanning && !node.is_system_meta() && nid != 0;
+        if show_del {
+            btns += 1;
+        }
+        12.0 + 26.0 + 9.0 + (btns as f32) * (ROW_H + 2.0) + if show_del { 9.0 } else { 0.0 }
+    } else {
+        12.0 + ROW_H
+    };
+
+    let screen = ctx.screen_rect().shrink(8.0);
+    let mut x = menu.pos.x;
+    let mut y = menu.pos.y;
+    if x + MENU_W > screen.max.x {
+        x = (menu.pos.x - MENU_W).max(screen.min.x);
+    }
+    if y + exact_h > screen.max.y {
+        y = (menu.pos.y - exact_h).max(screen.min.y);
+    }
+    x = x.clamp(screen.min.x, (screen.max.x - MENU_W).max(screen.min.x));
+    y = y.clamp(screen.min.y, (screen.max.y - exact_h).max(screen.min.y));
+
+    let area_resp = egui::Area::new(egui::Id::new(("diskpulse_ctx_menu", menu.open_seq)))
+        .kind(egui::UiKind::Menu)
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::new(x, y))
+        .constrain(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(tokens.bg_card)
+                .stroke(Stroke::new(1.0_f32, tokens.border_strong))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(ctx.style().visuals.popup_shadow)
+                .inner_margin(egui::Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    let inner_w = MENU_W - 12.0;
+                    ui.set_min_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+
+                    ui.vertical(|ui| {
+                        if let Some(nid) = target_node {
+                            let node = &tree.nodes[nid as usize];
+                            let name = tree.node_name(nid);
+                            let sz_str = format_bytes_short(node.metric_size(metric));
+
+                            // Crisp header row: icon dot + elided name + right-aligned size
+                            let (hdr_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(inner_w, 24.0),
+                                Sense::hover(),
+                            );
+                            let hp = ui.painter_at(hdr_rect);
+                            let dot_col = category_color(node.category(), tokens.mode);
+                            hp.circle_filled(
+                                Pos2::new(hdr_rect.min.x + 9.0, hdr_rect.center().y),
+                                3.8,
+                                dot_col,
+                            );
+                            hp.text(
+                                Pos2::new(hdr_rect.min.x + 19.0, hdr_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                elide_text(name, inner_w - 86.0, 12.0),
+                                FontId::proportional(12.0),
+                                tokens.text_primary,
+                            );
+                            hp.text(
+                                Pos2::new(hdr_rect.max.x - 6.0, hdr_rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                sz_str,
+                                FontId::monospace(10.5),
+                                tokens.text_muted,
+                            );
+
+                            paint_menu_divider(ui, inner_w, tokens);
+
+                            if menu.allow_jump_to_map
+                                && menu_row_button(ui, inner_w, ROW_H, "⊞  Показать на карте плиток", tokens.accent, tokens)
+                            {
+                                actions.push(CanvasAction::JumpToMap(nid));
+                                close = true;
+                            }
+                            if node.is_dir()
+                                && menu_row_button(ui, inner_w, ROW_H, "🔍  Детализировать папку", tokens.text_primary, tokens)
+                            {
+                                actions.push(CanvasAction::DrillDown {
+                                    node_id: nid,
+                                    origin_rect: None,
+                                });
+                                close = true;
+                            }
+                            if menu_row_button(ui, inner_w, ROW_H, "📂  Показать в Проводнике", tokens.text_primary, tokens) {
+                                actions.push(CanvasAction::RevealInExplorer(nid));
+                                close = true;
+                            }
+                            if menu_row_button(ui, inner_w, ROW_H, "💻  Открыть в терминале", tokens.text_primary, tokens) {
+                                actions.push(CanvasAction::OpenTerminal(nid));
+                                close = true;
+                            }
+                            if menu_row_button(ui, inner_w, ROW_H, "📋  Копировать путь", tokens.text_primary, tokens) {
+                                actions.push(CanvasAction::CopyPath(nid));
+                                close = true;
+                            }
+                            if menu_row_button(ui, inner_w, ROW_H, "ℹ  Свойства Windows", tokens.text_primary, tokens) {
+                                actions.push(CanvasAction::ShowProperties(nid));
+                                close = true;
+                            }
+                            if !is_live_scanning && !node.is_system_meta() && nid != 0 {
+                                paint_menu_divider(ui, inner_w, tokens);
+                                if menu_row_button(
+                                    ui,
+                                    inner_w,
+                                    ROW_H,
+                                    "🗑  Переместить в корзину",
+                                    tokens.danger,
+                                    tokens,
+                                ) {
+                                    actions.push(CanvasAction::RequestDelete(nid));
+                                    close = true;
+                                }
+                            }
+                        } else if current_root != 0
+                            && menu_row_button(
+                                ui,
+                                inner_w,
+                                ROW_H,
+                                "⬆  Подняться на уровень выше",
+                                tokens.text_primary,
+                                tokens,
+                            )
+                        {
+                            actions.push(CanvasAction::GoUp);
+                            close = true;
+                        }
+                    });
+                });
         });
-        ui.close_menu();
-    }
-    if ui.button("📂 Показать в Проводнике").clicked() {
-        actions.push(CanvasAction::RevealInExplorer(node_id));
-        ui.close_menu();
-    }
-    if ui.button("💻 Открыть в терминале").clicked() {
-        actions.push(CanvasAction::OpenTerminal(node_id));
-        ui.close_menu();
-    }
-    if ui.button("📋 Копировать путь").clicked() {
-        actions.push(CanvasAction::CopyPath(node_id));
-        ui.close_menu();
-    }
-    if ui.button("ℹ Свойства Windows").clicked() {
-        actions.push(CanvasAction::ShowProperties(node_id));
-        ui.close_menu();
-    }
-    if !is_live_scanning && !node.is_system_meta() && node_id != 0 {
-        ui.separator();
-        if ui
-            .button(egui::RichText::new("🗑 Переместить в корзину").color(Color32::from_rgb(242, 97, 108)))
-            .clicked()
-        {
-            actions.push(CanvasAction::RequestDelete(node_id));
-            ui.close_menu();
+
+    // Close cleanly on Escape or any pointer press outside the menu (after the opening frame!)
+    if !close && ctx.cumulative_pass_nr() > menu.opened_frame {
+        let menu_rect = area_resp.response.rect;
+        let dismiss = ctx.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                return true;
+            }
+            if i.pointer.any_pressed() {
+                if let Some(pos) = i.pointer.interact_pos() {
+                    return !menu_rect.contains(pos);
+                }
+                return true;
+            }
+            false
+        });
+        if dismiss {
+            close = true;
         }
     }
+
+    (actions, close)
+}
+
+fn paint_menu_divider(ui: &mut egui::Ui, width: f32, tokens: &ThemeTokens) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 7.0), Sense::hover());
+    let y = rect.center().y;
+    ui.painter().line_segment(
+        [Pos2::new(rect.min.x + 4.0, y), Pos2::new(rect.max.x - 4.0, y)],
+        Stroke::new(1.0_f32, tokens.border),
+    );
+}
+
+fn menu_row_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    label: &str,
+    text_color: Color32,
+    tokens: &ThemeTokens,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let painter = ui.painter_at(rect);
+    if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(5), tokens.bg_hover);
+    }
+    painter.text(
+        Pos2::new(rect.min.x + 10.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        elide_text(label, width - 18.0, 12.2),
+        FontId::proportional(12.2),
+        text_color,
+    );
+    resp.clicked()
 }
 
 pub fn elide_text(text: &str, max_px: f32, font_size: f32) -> String {
@@ -1040,5 +1254,84 @@ fn paint_virtual_tooltip(
             FontId::proportional(10.8),
             tokens.warning,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::FLAG_IS_DIR;
+
+    #[test]
+    fn context_menu_layout_is_strictly_vertical_on_ultrawide_21_9() {
+        let mut tree = DiskTree::new(r"C:\".to_owned(), 16);
+        let users = tree.add_child(0, "Users", 0, 0, FLAG_IS_DIR);
+        let docs = tree.add_child(users, "Documents", 0, 0, FLAG_IS_DIR);
+        let video = tree.add_child(docs, "demo.mkv", 500_000_000, 500_000_000, 0);
+        tree.finalize(SizeMetric::Logical);
+
+        let tokens = ThemeTokens::from_mode(ThemeMode::Dark);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(3440.0, 1440.0));
+        let ctx = egui::Context::default();
+
+        // Simulate sequence:
+        // 1) Root level right-click on folder
+        // 2) Drilled down into Users -> right-click on nested folder near center
+        // 3) Drilled down into Documents -> right-click on file at bottom-right corner of 21:9 monitor
+        // 4) Drilled down into Documents -> right-click on background gap (node_id = None -> GoUp only)
+        let cases = [
+            (0u32, Some(users), Pos2::new(900.0, 420.0), 1u64, 180.0f32),
+            (users, Some(docs), Pos2::new(1900.0, 600.0), 2u64, 180.0f32),
+            (docs, Some(video), Pos2::new(3425.0, 1425.0), 3u64, 150.0f32),
+            (docs, None, Pos2::new(3410.0, 1410.0), 4u64, 34.0f32),
+        ];
+
+        for (cur_root, nid, click_pos, seq, min_h) in cases {
+            let menu = ContextMenuState {
+                pos: click_pos,
+                node_id: nid,
+                allow_jump_to_map: false,
+                open_seq: seq,
+                opened_frame: ctx.cumulative_pass_nr(),
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let (_acts, closed) = show_custom_context_menu(
+                    ctx,
+                    &menu,
+                    &tree,
+                    cur_root,
+                    SizeMetric::Logical,
+                    false,
+                    &tokens,
+                );
+                assert!(!closed, "menu should stay open on frame of creation (case {seq})");
+            });
+
+            let area_id = egui::Id::new(("diskpulse_ctx_menu", seq));
+            let rect = ctx
+                .memory(|m| m.area_rect(area_id))
+                .expect("context menu area rect must exist");
+
+            assert!(
+                rect.width() >= 240.0 && rect.width() <= 260.0,
+                "case {seq}: expected fixed ~248px width, got {:?}",
+                rect
+            );
+            assert!(
+                rect.height() >= min_h,
+                "case {seq}: expected vertical menu height >= {min_h}, got {:?}",
+                rect
+            );
+            assert!(
+                screen.contains_rect(rect),
+                "case {seq}: menu rect {:?} overflowed 3440x1440 screen {:?}",
+                rect,
+                screen
+            );
+        }
     }
 }

@@ -33,16 +33,11 @@ struct LayoutKey {
 pub struct TreemapCache {
     key: Option<LayoutKey>,
     pub tiles: Vec<TreemapTile>,
-    pub context_target: Option<u32>,
 }
 
 impl TreemapCache {
     pub fn invalidate(&mut self) {
         self.key = None;
-    }
-
-    pub fn clear_context_target(&mut self) {
-        self.context_target = None;
     }
 
     /// Ensure cached layout matches current parameters.

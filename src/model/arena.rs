@@ -182,6 +182,7 @@ impl FileCategory {
 pub const FLAG_IS_DIR: u8 = 1 << 0;
 pub const FLAG_SYSTEM_META: u8 = 1 << 1;
 pub const FLAG_ACCESS_DENIED: u8 = 1 << 2;
+pub const FLAG_SKIPPED_FAST: u8 = 1 << 3;
 
 /// Ultra-compact 48-byte flat-arena node.
 /// 1,000,000 files occupy only ~48 MB of node storage plus ~18-24 MB of contiguous filename bytes!
@@ -219,6 +220,11 @@ impl Node {
     #[inline]
     pub fn is_access_denied(&self) -> bool {
         (self.flags & FLAG_ACCESS_DENIED) != 0
+    }
+
+    #[inline]
+    pub fn is_skipped_fast(&self) -> bool {
+        (self.flags & FLAG_SKIPPED_FAST) != 0
     }
 
     #[inline]
@@ -276,6 +282,8 @@ pub struct DiskTree {
     pub is_volume_root: bool,
     /// Total folders where access was denied (non-admin local or restricted remote shares).
     pub access_denied_count: u64,
+    /// Total high-file-count system/cache folders skipped in remote Fast Overview mode.
+    pub skipped_fast_count: u64,
     /// Name of engine that produced this tree.
     pub engine_name: String,
     /// Elapsed wall-clock scan duration in seconds.
@@ -298,6 +306,7 @@ impl DiskTree {
             volume_free_bytes: None,
             is_volume_root,
             access_denied_count: 0,
+            skipped_fast_count: 0,
             engine_name: String::new(),
             scan_duration_secs: 0.0,
         };
@@ -810,6 +819,7 @@ impl DiskTree {
         snap.volume_free_bytes = self.volume_free_bytes;
         snap.is_volume_root = self.is_volume_root;
         snap.access_denied_count = self.access_denied_count;
+        snap.skipped_fast_count = self.skipped_fast_count;
         snap.category_stats = self.category_stats;
         snap.engine_name = format!("{engine_label} (в реальном времени)");
         snap.scan_duration_secs = elapsed_secs;
