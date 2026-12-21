@@ -2,12 +2,26 @@
 
 [![Windows x64](https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows&logoColor=white)](https://github.com/des1nk/DiskPulse/releases)
 [![Rust](https://img.shields.io/badge/built%20with-Rust-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Portable](https://img.shields.io/badge/portable-~4.3%20MB%20single%20exe-38C986)](https://github.com/des1nk/DiskPulse/releases/latest)
+[![Portable](https://img.shields.io/badge/portable-~4.4%20MB%20single%20exe-38C986)](https://github.com/des1nk/DiskPulse/releases/latest)
+[![VirusTotal](https://img.shields.io/badge/VirusTotal-0%2F65%20clean-38C986?logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file/2ae54b90938fc19a0012e5172da46785d1c273eb19515b9bca2a4c18f6af06db/detection)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **DiskPulse** — сверхбыстрый портативный анализатор дискового пространства для Windows на **Rust** (в духе WizTree, TreeSize и SpaceSniffer) с live-визуализацией растущих плиток, прямым чтением NTFS `$MFT` и поддержкой анализа удалённых ПК внутри Windows-домена.
 
-> **Скачать готовый портативный файл (без установки):** перейдите в раздел [**Releases**](https://github.com/des1nk/DiskPulse/releases/latest) и скачайте `DiskPulse.exe` (~4.3 МБ).
+> **Скачать готовый портативный файл (без установки):** перейдите в раздел [**Releases**](https://github.com/des1nk/DiskPulse/releases/latest) и скачайте `DiskPulse.exe` (~4.4 МБ).
+
+---
+
+## Скриншоты
+
+### Плиточная карта (Treemap) — тёмная тема и блок «Свободное место»
+![DiskPulse Treemap Dark](docs/screenshots/treemap-dark.png)
+
+### Кольцевая диаграмма (Sunburst)
+![DiskPulse Sunburst Dark](docs/screenshots/sunburst-dark.png)
+
+### Светлая тема — полноэкранная детализация папок
+![DiskPulse Treemap Light](docs/screenshots/treemap-light.png)
 
 ---
 
@@ -39,11 +53,20 @@
 
 | Параметр | Значение |
 |---|---|
-| Размер портативного `.exe` | **~4.3 МБ** (один файл, 0 внешних DLL) |
+| Размер портативного `.exe` | **~4.4 МБ** (один файл, 0 внешних DLL) |
 | Системные зависимости | Только встроенные DLL Windows 10/11 (не нужны VC++ Redist, .NET, WebView2) |
 | Память на 1 узел дерева | **48 байт** (плоская Arena `Vec<Node>` + единый UTF-8 пул имён без heap-фрагментации) |
 | Скорость Win32 Parallel (NVMe) | **~200 000 – 365 000 объектов/с** (837K файлов + 209K папок = 308 ГБ за ~3.8 с) |
 | Нагрузка CPU в простое | **0%** (реактивная перерисовка GPU через `egui` / `glow`) |
+
+---
+
+## Безопасность и приватность
+
+- **Проверено антивирусами (VirusTotal `0 / 65`)**: актуальная сборка `DiskPulse.exe` v0.2.0 не вызывает ни одного срабатывания ([отчёт VirusTotal](https://www.virustotal.com/gui/file/2ae54b90938fc19a0012e5172da46785d1c273eb19515b9bca2a4c18f6af06db/detection) — чисто у Microsoft Defender, Kaspersky, ESET, Dr.Web, BitDefender, CrowdStrike, SentinelOne и остальных движков; `0` созданных файлов и `0` сетевых обращений в песочницах).
+- **Только оперативная память (RAM), без временных файлов**: все результаты сканирования, дерево папок и live-снимки хранятся исключительно в RAM и полностью освобождаются при закрытии приложения. DiskPulse не создаёт временных файлов (`%TEMP%`), кэшей, логов, конфигов или записей в реестре. Единственная запись на диск происходит только при явном экспорте отчёта (`⬇ CSV`).
+- **Без телеметрии и доступа в интернет**: приложение работает полностью офлайн; анализ удалённых ПК использует только стандартный локальный SMB (`445/tcp`) без установки агентов, а учётные данные не сохраняются на диск.
+- **SHA-256 (`DiskPulse.exe` v0.2.0)**: `2AE54B90938FC19A0012E5172DA46785D1C273EB19515B9BCA2A4C18F6AF06DB`
 
 ---
 
