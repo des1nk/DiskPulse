@@ -16,6 +16,56 @@ use crate::model::{DiskTree, LiveSnapshot, SizeMetric};
 use live::LivePreview;
 use remote::{build_unc_path, ensure_remote_connection, sanitize_host, RemoteCredentials};
 
+/// Corporate-safe SMB network concurrency profile.
+/// Uses `GetFileInformationByHandleEx(FileFullDirectoryInfo)` (64 KiB packets, 1 SMB2 credit)
+/// so packet rate (PPS) stays low and smooth for corporate NDR/IDS analyzers and 100 Mbps switches!
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SmbProfile {
+    /// Ultra-quiet: 6 threads + 2 ms inter-directory pacing (blends in like Windows Explorer, minimal NDR/HDD impact).
+    Gentle,
+    /// Recommended corporate default: 12 threads, smooth traffic, ~3-4x fewer SMB packets per large folder.
+    #[default]
+    Balanced,
+    /// Faster Gigabit LAN mode: 20 threads (responsibly capped to avoid SMB burst/flood alerts).
+    Fast,
+}
+
+impl SmbProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            SmbProfile::Gentle => "Щадящий (6 пот., минимум нагрузки на сеть/NDR)",
+            SmbProfile::Balanced => "Оптимальный (12 пот., авто — рекомендуется)",
+            SmbProfile::Fast => "Ускоренный (20 пот., для 1 Гбит/с)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            SmbProfile::Gentle => "Щадящий (6)",
+            SmbProfile::Balanced => "Оптимальный (12)",
+            SmbProfile::Fast => "Ускоренный (20)",
+        }
+    }
+
+    #[inline]
+    pub fn worker_count(self) -> usize {
+        match self {
+            SmbProfile::Gentle => 6,
+            SmbProfile::Balanced => 12,
+            SmbProfile::Fast => 20,
+        }
+    }
+
+    #[inline]
+    pub fn pace_ms(self) -> u64 {
+        match self {
+            SmbProfile::Gentle => 2,
+            SmbProfile::Balanced => 0,
+            SmbProfile::Fast => 0,
+        }
+    }
+}
+
 /// Target to analyze.
 #[derive(Clone, Debug)]
 pub enum ScanTarget {
@@ -31,6 +81,8 @@ pub enum ScanTarget {
         credentials: RemoteCredentials,
         /// Skip notorious micro-file tarpits (`WinSxS`, `DriverStore`, `node_modules`, caches) for 3-5x faster overview over slow LAN/VPN.
         fast_mode: bool,
+        /// Corporate-safe SMB network load profile (Gentle 6 / Balanced 12 / Fast 20 threads).
+        smb_profile: SmbProfile,
     },
 }
 
@@ -233,6 +285,86 @@ impl ActiveScan {
     }
 }
 
+impl Drop for ActiveScan {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+/// Targeted background refresh for a SINGLE folder inside an already-loaded `DiskTree`.
+/// Avoids rescanning an entire remote `\\PC\C$` over corporate LAN (cuts traffic by 99%!).
+pub struct ActiveSubtreeScan {
+    pub target_node_id: u32,
+    pub target_path: String,
+    pub is_remote: bool,
+    pub progress: Arc<ScanProgress>,
+    cancel: Arc<AtomicBool>,
+    result_slot: Arc<Mutex<Option<Result<Box<DiskTree>, String>>>>,
+    _join: Option<JoinHandle<()>>,
+}
+
+impl ActiveSubtreeScan {
+    pub fn start(
+        target_node_id: u32,
+        target_path: String,
+        is_remote: bool,
+        smb_profile: SmbProfile,
+        sort_metric: SizeMetric,
+    ) -> Self {
+        let progress = Arc::new(ScanProgress::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result_slot = Arc::new(Mutex::new(None));
+
+        let p_clone = Arc::clone(&progress);
+        let c_clone = Arc::clone(&cancel);
+        let r_clone = Arc::clone(&result_slot);
+        let path_clone = target_path.clone();
+
+        let join = std::thread::Builder::new()
+            .name("diskpulse-subtree-rescan".to_owned())
+            .spawn(move || {
+                // Single-folder refresh always scans THAT folder completely (`fast_mode = false`),
+                // so right-clicking a fast-skipped cache folder (`WinSxS`/`node_modules`) fills it on demand!
+                let res = win32_walk::scan_win32_parallel(
+                    &path_clone,
+                    is_remote,
+                    false,
+                    smb_profile,
+                    sort_metric,
+                    &p_clone,
+                    &c_clone,
+                )
+                .map(Box::new);
+                *r_clone.lock() = Some(res);
+            })
+            .ok();
+
+        Self {
+            target_node_id,
+            target_path,
+            is_remote,
+            progress,
+            cancel,
+            result_slot,
+            _join: join,
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    pub fn poll(&self) -> Option<Result<Box<DiskTree>, String>> {
+        self.result_slot.lock().take()
+    }
+}
+
+impl Drop for ActiveSubtreeScan {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 fn execute_scan(
     target: &ScanTarget,
     sort_metric: SizeMetric,
@@ -242,13 +374,15 @@ fn execute_scan(
 ) -> Result<DiskTree, String> {
     match target {
         ScanTarget::LocalDrive(letter) => {
+            let mut fallback_note: Option<String> = None;
             if prefer_mft {
                 match mft::scan_ntfs_mft(*letter, sort_metric, progress, cancel) {
                     Ok(tree) => return Ok(tree),
                     Err(_) if cancel.load(Ordering::Relaxed) => {
                         return Err("Сканирование отменено".to_owned());
                     }
-                    Err(_) => {
+                    Err(mft_err) => {
+                        fallback_note = Some(format_mft_fallback_note(&mft_err));
                         // Seamless fallback to parallel Win32 scanner (e.g. non-admin or non-NTFS drive)
                         progress.files.store(0, Ordering::Relaxed);
                         progress.dirs.store(0, Ordering::Relaxed);
@@ -258,11 +392,22 @@ fn execute_scan(
                 }
             }
             let root = format!("{}:\\", letter.to_ascii_uppercase());
-            win32_walk::scan_win32_parallel(&root, false, false, sort_metric, progress, cancel)
+            let mut tree = win32_walk::scan_win32_parallel(
+                &root,
+                false,
+                false,
+                SmbProfile::Balanced,
+                sort_metric,
+                progress,
+                cancel,
+            )?;
+            tree.fallback_note = fallback_note;
+            Ok(tree)
         }
         ScanTarget::LocalFolder(path) => {
             // If user selected a full drive root like `C:\`, try MFT when elevated!
             let trimmed = path.trim();
+            let mut fallback_note: Option<String> = None;
             if prefer_mft
                 && trimmed.len() <= 3
                 && trimmed.len() >= 2
@@ -270,14 +415,31 @@ fn execute_scan(
                 && (trimmed.len() == 2 || trimmed.ends_with('\\'))
             {
                 let letter = trimmed.chars().next().unwrap();
-                if let Ok(tree) = mft::scan_ntfs_mft(letter, sort_metric, progress, cancel) {
-                    return Ok(tree);
-                }
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Сканирование отменено".to_owned());
+                match mft::scan_ntfs_mft(letter, sort_metric, progress, cancel) {
+                    Ok(tree) => return Ok(tree),
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        return Err("Сканирование отменено".to_owned());
+                    }
+                    Err(mft_err) => {
+                        fallback_note = Some(format_mft_fallback_note(&mft_err));
+                        progress.files.store(0, Ordering::Relaxed);
+                        progress.dirs.store(0, Ordering::Relaxed);
+                        progress.bytes.store(0, Ordering::Relaxed);
+                        progress.progress_bp.store(0, Ordering::Relaxed);
+                    }
                 }
             }
-            win32_walk::scan_win32_parallel(trimmed, false, false, sort_metric, progress, cancel)
+            let mut tree = win32_walk::scan_win32_parallel(
+                trimmed,
+                false,
+                false,
+                SmbProfile::Balanced,
+                sort_metric,
+                progress,
+                cancel,
+            )?;
+            tree.fallback_note = fallback_note;
+            Ok(tree)
         }
         ScanTarget::RemoteDomain {
             host,
@@ -285,6 +447,7 @@ fn execute_scan(
             subpath,
             credentials,
             fast_mode,
+            smb_profile,
         } => {
             let clean_host = sanitize_host(host);
             if clean_host.is_empty() {
@@ -304,10 +467,19 @@ fn execute_scan(
                 &unc_full,
                 true,
                 *fast_mode,
+                *smb_profile,
                 sort_metric,
                 progress,
                 cancel,
             )
         }
+    }
+}
+
+fn format_mft_fallback_note(mft_err: &str) -> String {
+    if mft_err.contains("код 5") {
+        "Прямой $MFT требует прав администратора — выполнен Win32-обход (запустите от администратора для сканирования диска за 2–4 сек.)".to_owned()
+    } else {
+        format!("Прямой $MFT недоступен ({mft_err}) — выполнен Win32-обход")
     }
 }

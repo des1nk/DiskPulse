@@ -2,8 +2,12 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, Align2, CornerRadius, FontId, Pos2, Rect, Sense, Vec2};
 
-use crate::model::{format_bytes_short, DiskTree, SizeMetric};
-use crate::viz::{category_color, with_alpha, ThemeTokens};
+use crate::model::{
+    format_bytes_short, format_delta_bytes, DiffSnapshot, DiskTree, SizeMetric,
+};
+use crate::viz::{
+    age_heatmap_color, category_color, diff_delta_color, with_alpha, ColorMode, ThemeTokens,
+};
 
 use super::treemap_view::{elide_text, CanvasAction};
 
@@ -25,12 +29,16 @@ pub fn show_tree_panel(
     selected_node: Option<u32>,
     hovered_node: Option<u32>,
     search_query: &str,
+    color_mode: ColorMode,
+    today_days: u16,
+    diff_snapshot: Option<&DiffSnapshot>,
     tokens: &ThemeTokens,
 ) -> Vec<CanvasAction> {
     let mut actions = Vec::new();
     if (current_root as usize) >= tree.nodes.len() {
         return actions;
     }
+    let active_diff = diff_snapshot.filter(|s| s.matches_root(&tree.root_path));
     let trimmed_q = search_query.trim();
 
     if !trimmed_q.is_empty() {
@@ -208,7 +216,18 @@ pub fn show_tree_panel(
                 }
 
                 // Inline proportional heatbar along bottom/background of row
-                let cat_col = category_color(node.category(), tokens.mode);
+                let row_delta = if color_mode == ColorMode::Diff {
+                    active_diff.map(|s| s.delta_for(tree, row.node_id))
+                } else {
+                    None
+                };
+                let cat_col = match color_mode {
+                    ColorMode::Category => category_color(node.category(), tokens.mode),
+                    ColorMode::Age => age_heatmap_color(node.modified_days, today_days, tokens.mode),
+                    ColorMode::Diff => row_delta
+                        .map(|d| diff_delta_color(d, tokens.mode))
+                        .unwrap_or_else(|| category_color(node.category(), tokens.mode)),
+                };
                 let bar_w = (rect.width() * share).max(if sz > 0 { 2.0 } else { 0.0 });
                 let bar_rect = Rect::from_min_max(
                     Pos2::new(rect.min.x, rect.max.y - 2.5),
@@ -255,18 +274,21 @@ pub fn show_tree_panel(
                 painter.circle_filled(Pos2::new(x + 3.0, rect.center().y), 3.6, cat_col);
                 x += 12.0;
 
-                // Right-aligned size + percentage
+                // Right-aligned size + percentage (or Δ delta in Diff mode!)
                 let size_str = if node.is_skipped_fast() {
                     "[кэш]".to_owned()
                 } else {
                     format_bytes_short(sz)
                 };
-                let pct_str = if node.is_skipped_fast() {
-                    "—".to_owned()
-                } else {
-                    format!("{:.0}%", share * 100.0)
-                };
-                let right_reserved = 94.0;
+                let (right_col_str, right_col_color, right_reserved) =
+                    if let Some(d) = row_delta.filter(|&v| v != 0) {
+                        let col = if d > 0 { tokens.danger } else { tokens.success };
+                        (format_delta_bytes(d), col, 128.0_f32)
+                    } else if node.is_skipped_fast() {
+                        ("—".to_owned(), tokens.text_muted, 94.0_f32)
+                    } else {
+                        (format!("{:.0}%", share * 100.0), tokens.text_muted, 94.0_f32)
+                    };
                 let max_name_w = (rect.max.x - right_reserved - x).max(24.0);
                 let label = elide_text(name, max_name_w, 12.0);
 
@@ -284,8 +306,13 @@ pub fn show_tree_panel(
                     },
                 );
 
+                let size_x = if right_reserved > 100.0 {
+                    rect.max.x - 68.0
+                } else {
+                    rect.max.x - 36.0
+                };
                 painter.text(
-                    Pos2::new(rect.max.x - 36.0, rect.center().y),
+                    Pos2::new(size_x, rect.center().y),
                     Align2::RIGHT_CENTER,
                     size_str,
                     FontId::monospace(11.0),
@@ -298,9 +325,9 @@ pub fn show_tree_panel(
                 painter.text(
                     Pos2::new(rect.max.x - 6.0, rect.center().y),
                     Align2::RIGHT_CENTER,
-                    pct_str,
+                    right_col_str,
                     FontId::monospace(10.0),
-                    tokens.text_muted,
+                    right_col_color,
                 );
 
                 // Click handling: chevron toggles expand; clicking row selects; double-click drills down!

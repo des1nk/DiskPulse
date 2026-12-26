@@ -10,12 +10,20 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let mut initial_path: Option<String> = None;
     let mut initial_fast = false;
+    let mut initial_smb_profile = scanner::SmbProfile::Balanced;
     for arg in std::env::args().skip(1) {
         if arg.eq_ignore_ascii_case("--fast")
             || arg.eq_ignore_ascii_case("-f")
             || arg.eq_ignore_ascii_case("/fast")
         {
             initial_fast = true;
+        } else if arg.eq_ignore_ascii_case("--gentle")
+            || arg.eq_ignore_ascii_case("--quiet")
+            || arg.eq_ignore_ascii_case("-g")
+        {
+            initial_smb_profile = scanner::SmbProfile::Gentle;
+        } else if arg.eq_ignore_ascii_case("--turbo-smb") {
+            initial_smb_profile = scanner::SmbProfile::Fast;
         } else if initial_path.is_none() {
             initial_path = Some(arg);
         }
@@ -40,7 +48,14 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "DiskPulse",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::DiskPulseApp::new(cc, initial_path, initial_fast)))),
+        Box::new(move |cc| {
+            Ok(Box::new(ui::DiskPulseApp::new(
+                cc,
+                initial_path,
+                initial_fast,
+                initial_smb_profile,
+            )))
+        }),
     )
 }
 

@@ -3,11 +3,12 @@ use eframe::egui::{
 };
 
 use crate::model::{
-    format_bytes, format_count, is_virtual_node, DiskTree, FileCategory, SizeMetric, VIRTUAL_FREE,
+    format_bytes, format_count, is_collapsed_node, is_synthetic_node, is_virtual_node,
+    DiffSnapshot, DiskTree, FileCategory, ParsedQuery, SizeMetric, VIRTUAL_COLLAPSED, VIRTUAL_FREE,
 };
 use crate::viz::{
-    category_color, darken, lighten, palette::folder_container_color, with_alpha, SunburstCache,
-    ThemeMode, ThemeTokens,
+    age_heatmap_color, category_color, darken, diff_delta_color, lighten,
+    palette::folder_container_color, with_alpha, ColorMode, SunburstCache, ThemeMode, ThemeTokens,
 };
 
 use super::treemap_view::{elide_text, paint_rich_tooltip, CanvasAction};
@@ -26,6 +27,9 @@ pub struct SunburstViewParams<'a> {
     pub is_live_scanning: bool,
     pub suppress_tooltip: bool,
     pub stable_ids: Option<&'a [u32]>,
+    pub color_mode: ColorMode,
+    pub today_days: u16,
+    pub diff_snapshot: Option<&'a DiffSnapshot>,
 }
 
 /// Render the interactive concentric Radial Sunburst Chart (DaisyDisk-style).
@@ -73,7 +77,22 @@ pub fn show_sunburst_canvas(
             .map(|p| p.distance(center) < cache.hub_radius)
             .unwrap_or(false);
         if let Some(arc) = click_arc {
-            if !is_virtual_node(arc.node_id) {
+            if is_collapsed_node(arc.node_id) {
+                if let Some(grp) = cache.collapsed_info(&arc).copied() {
+                    if grp.parent_id != params.current_root
+                        && (grp.parent_id as usize) < params.tree.nodes.len()
+                    {
+                        actions.push(CanvasAction::DrillDown {
+                            node_id: grp.parent_id,
+                            origin_rect: None,
+                        });
+                    } else if grp.first_hidden_node != crate::model::NONE
+                        && (grp.first_hidden_node as usize) < params.tree.nodes.len()
+                    {
+                        actions.push(CanvasAction::Select(grp.first_hidden_node));
+                    }
+                }
+            } else if !is_virtual_node(arc.node_id) {
                 if arc.is_dir {
                     actions.push(CanvasAction::DrillDown {
                         node_id: arc.node_id,
@@ -97,7 +116,7 @@ pub fn show_sunburst_canvas(
         let target = cache
             .hit_test(pos, center)
             .map(|a| a.node_id)
-            .filter(|&id| !is_virtual_node(id) && (id as usize) < params.tree.nodes.len());
+            .filter(|&id| !is_synthetic_node(id) && (id as usize) < params.tree.nodes.len());
         if target.is_some() || params.current_root != 0 {
             actions.push(CanvasAction::OpenContextMenu {
                 node_id: target,
@@ -112,8 +131,11 @@ pub fn show_sunburst_canvas(
     painter.rect_filled(canvas_rect, CornerRadius::same(8), params.tokens.bg_app);
 
     let mode = params.tokens.mode;
-    let query_lower = params.search_query.trim().to_ascii_lowercase();
-    let has_filter = params.filter_category.is_some() || !query_lower.is_empty();
+    let parsed_query = ParsedQuery::parse(params.search_query);
+    let has_filter = params.filter_category.is_some() || !parsed_query.is_empty();
+    let active_diff = params
+        .diff_snapshot
+        .filter(|s| s.matches_root(&params.tree.root_path));
 
     // Paint subtle concentric guide rings
     for ring in 1..=4 {
@@ -165,6 +187,42 @@ pub fn show_sunburst_canvas(
             continue;
         }
 
+        if is_collapsed_node(arc.node_id) {
+            let is_hov = hovered_arc
+                .map(|h| h.node_id == VIRTUAL_COLLAPSED && h.collapsed_idx == arc.collapsed_idx)
+                .unwrap_or(false);
+            let mut col = match mode {
+                ThemeMode::Dark => Color32::from_rgb(66, 78, 102),
+                ThemeMode::Light => Color32::from_rgb(176, 188, 210),
+            };
+            if is_hov {
+                col = lighten(col, 0.16);
+            }
+            let r_out = if is_hov { arc.r_outer + 5.0 } else { arc.r_outer };
+            let stroke = if is_hov {
+                Stroke::new(1.8_f32, Color32::WHITE)
+            } else {
+                Stroke::new(1.0_f32, params.tokens.bg_app)
+            };
+            paint_annular_wedge(&painter, center, arc.r_inner, r_out, arc.angle_start, arc.angle_end, col, stroke);
+            let span = arc.angle_end - arc.angle_start;
+            if span >= 0.34 {
+                if let Some(grp) = cache.collapsed_info(arc) {
+                    let mid_a = (arc.angle_start + arc.angle_end) * 0.5;
+                    let mid_r = (arc.r_inner + r_out) * 0.5;
+                    let pos = Pos2::new(center.x + mid_a.cos() * mid_r, center.y + mid_a.sin() * mid_r);
+                    painter.text(
+                        pos,
+                        Align2::CENTER_CENTER,
+                        format!("+{}", grp.hidden_count),
+                        FontId::proportional(10.5),
+                        params.tokens.text_primary,
+                    );
+                }
+            }
+            continue;
+        }
+
         let node = &params.tree.nodes[arc.node_id as usize];
         let name = params.tree.node_name(arc.node_id);
 
@@ -175,21 +233,28 @@ pub fn show_sunburst_canvas(
                 .filter_category
                 .map(|fc| !node.is_dir() && node.category() == fc)
                 .unwrap_or(true);
-            let search_ok = if query_lower.is_empty() {
-                true
-            } else if let Some(ext) = query_lower.strip_prefix("*.") {
-                !node.is_dir() && params.tree.node_ext(arc.node_id) == ext
-            } else {
-                name.to_lowercase().contains(&query_lower)
-            };
+            let search_ok = parsed_query.is_empty()
+                || parsed_query.matches_node(params.tree, arc.node_id, params.metric, params.today_days);
             cat_ok && search_ok
         };
 
-        let mut col = if arc.is_dir {
-            let base = folder_container_color(arc.color_seed, arc.depth, mode);
-            lighten(base, 0.16)
-        } else {
-            category_color(node.category(), mode)
+        let mut col = match params.color_mode {
+            ColorMode::Category => {
+                if arc.is_dir {
+                    let base = folder_container_color(arc.color_seed, arc.depth, mode);
+                    lighten(base, 0.16)
+                } else {
+                    category_color(node.category(), mode)
+                }
+            }
+            ColorMode::Age => age_heatmap_color(node.modified_days, params.today_days, mode),
+            ColorMode::Diff => {
+                if let Some(snap) = active_diff {
+                    diff_delta_color(snap.delta_for(params.tree, arc.node_id), mode)
+                } else {
+                    category_color(node.category(), mode)
+                }
+            }
         };
 
         if has_filter && !matches_filter {
@@ -220,12 +285,19 @@ pub fn show_sunburst_canvas(
             let mid_r = (r_in + r_out) * 0.5;
             let pos = Pos2::new(center.x + mid_a.cos() * mid_r, center.y + mid_a.sin() * mid_r);
             let label = elide_text(name, (r_out - r_in).max(46.0) * 1.4, 10.5);
+            let luma =
+                (0.299 * col.r() as f32 + 0.587 * col.g() as f32 + 0.114 * col.b() as f32) / 255.0;
+            let lbl_col = if luma > 0.62 {
+                Color32::from_rgb(20, 28, 44)
+            } else {
+                Color32::WHITE
+            };
             painter.text(
                 pos,
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(10.5),
-                Color32::WHITE,
+                lbl_col,
             );
         }
     }
@@ -255,7 +327,17 @@ pub fn show_sunburst_canvas(
         .filter(|&id| is_virtual_node(id) || (id as usize) < params.tree.nodes.len())
         .unwrap_or(params.current_root);
     let max_hub_w = cache.hub_radius * 1.65;
-    let (hub_title, hub_size_str, hub_sub) = if is_virtual_node(display_id) {
+    let (hub_title, hub_size_str, hub_sub) = if let Some(h_arc) = hovered_arc.filter(|a| is_collapsed_node(a.node_id)) {
+        if let Some(grp) = cache.collapsed_info(&h_arc) {
+            (
+                "Мелкие объекты".to_owned(),
+                format_bytes(grp.total_bytes),
+                format!("+ {} шт.", format_count(grp.hidden_count as u64)),
+            )
+        } else {
+            (String::new(), String::new(), String::new())
+        }
+    } else if is_virtual_node(display_id) {
         let (free_b, unacc_b) = params.tree.virtual_volume_blocks(params.metric);
         if display_id == VIRTUAL_FREE {
             ("Свободно".to_owned(), format_bytes(free_b), "Свободное место".to_owned())
@@ -307,17 +389,21 @@ pub fn show_sunburst_canvas(
 
     if !params.suppress_tooltip {
         if let (Some(arc), Some(ptr)) = (hovered_arc, pointer_pos) {
-            paint_rich_tooltip(
-                ui,
-                canvas_rect,
-                ptr,
-                params.tree,
-                params.current_root,
-                arc.node_id,
-                params.metric,
-                params.is_live_scanning,
-                params.tokens,
-            );
+            if !is_collapsed_node(arc.node_id) {
+                paint_rich_tooltip(
+                    ui,
+                    canvas_rect,
+                    ptr,
+                    params.tree,
+                    params.current_root,
+                    arc.node_id,
+                    params.metric,
+                    params.is_live_scanning,
+                    params.today_days,
+                    active_diff,
+                    params.tokens,
+                );
+            }
         }
     }
 

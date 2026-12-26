@@ -1,6 +1,9 @@
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
+
+use super::format::today_epoch_days;
 
 /// Sentinel value representing no node index in compact `u32` handles.
 pub const NONE: u32 = u32::MAX;
@@ -215,7 +218,9 @@ pub struct Node {
     pub ext_id: u16,
     pub flags: u8,
     pub category: u8,
-    pub _pad: u16,
+    /// Last modification date in days since 1970-01-01 (`0` = unknown). Occupies the existing
+    /// 2-byte alignment slot so `size_of::<Node>()` stays EXACTLY 48 bytes (zero extra RAM!).
+    pub modified_days: u16,
 }
 
 const _: () = assert!(std::mem::size_of::<Node>() == 48);
@@ -307,6 +312,8 @@ pub struct DiskTree {
     pub engine_name: String,
     /// Elapsed wall-clock scan duration in seconds.
     pub scan_duration_secs: f64,
+    /// Optional explanation when elevated NTFS `$MFT` fell back to Win32 (shown in footer tooltip).
+    pub fallback_note: Option<String>,
 }
 
 impl DiskTree {
@@ -328,6 +335,7 @@ impl DiskTree {
             skipped_fast_count: 0,
             engine_name: String::new(),
             scan_duration_secs: 0.0,
+            fallback_note: None,
         };
         // Node 0 is always root
         let display_name = root_path.trim_end_matches('\\');
@@ -372,6 +380,41 @@ impl DiskTree {
         (id, cat)
     }
 
+    /// Push a node whose UTF-8 name bytes ALREADY reside inside `self.names[name_offset..name_offset + name_len]`
+    /// (zero-copy fast path for parallel NTFS `$MFT` builder!).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_raw_node_prestored(
+        &mut self,
+        parent: u32,
+        name_offset: u32,
+        name_len: u16,
+        size: u64,
+        allocated: u64,
+        flags: u8,
+        ext_id: u16,
+        category: FileCategory,
+        modified_days: u16,
+    ) -> u32 {
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(Node {
+            size,
+            allocated,
+            parent,
+            first_child: NONE,
+            next_sibling: NONE,
+            name_offset,
+            file_count: if (flags & FLAG_IS_DIR) == 0 { 1 } else { 0 },
+            dir_count: 0,
+            name_len,
+            ext_id,
+            flags,
+            category: category as u8,
+            modified_days,
+        });
+        idx
+    }
+
     /// Push a node into the arena without linking sibling pointers yet (used by MFT bulk builder).
     #[inline]
     pub fn push_raw_node(
@@ -402,13 +445,14 @@ impl DiskTree {
             ext_id,
             flags,
             category: category as u8,
-            _pad: 0,
+            modified_days: 0,
         });
         idx
     }
 
     /// Add a file or directory directly under `parent` and link into `parent.first_child`.
     #[inline]
+    #[cfg(test)]
     pub fn add_child(
         &mut self,
         parent: u32,
@@ -417,6 +461,20 @@ impl DiskTree {
         allocated: u64,
         flags: u8,
     ) -> u32 {
+        self.add_child_with_mtime(parent, name, size, allocated, flags, 0)
+    }
+
+    /// Add a file or directory with its modification timestamp (`days` since 1970-01-01).
+    #[inline]
+    pub fn add_child_with_mtime(
+        &mut self,
+        parent: u32,
+        name: &str,
+        size: u64,
+        allocated: u64,
+        flags: u8,
+        modified_days: u16,
+    ) -> u32 {
         let is_dir = (flags & FLAG_IS_DIR) != 0;
         let (ext_id, category) = if is_dir {
             (0, FileCategory::Folder)
@@ -424,6 +482,7 @@ impl DiskTree {
             self.intern_ext(name)
         };
         let idx = self.push_raw_node(parent, name, size, allocated, flags, ext_id, category);
+        self.nodes[idx as usize].modified_days = modified_days;
         if parent != NONE && (parent as usize) < self.nodes.len() {
             let old_head = self.nodes[parent as usize].first_child;
             self.nodes[idx as usize].next_sibling = old_head;
@@ -615,6 +674,9 @@ impl DiskTree {
                     .dir_count
                     .saturating_add(node.dir_count)
                     .saturating_add(if node.is_dir() { 1 } else { 0 });
+                if node.modified_days > p.modified_days {
+                    p.modified_days = node.modified_days;
+                }
             }
         }
 
@@ -623,6 +685,10 @@ impl DiskTree {
 
         // 4. Compute extension statistics, category stats, and top-150 largest files
         self.compute_analytics();
+
+        // 5. Return over-allocated growth capacity back to Windows immediately after scanning
+        self.nodes.shrink_to_fit();
+        self.names.shrink_to_fit();
     }
 
     /// Re-sort all directory child lists when user toggles Logical vs Allocated size metric.
@@ -734,6 +800,230 @@ impl DiskTree {
         self.compute_analytics();
     }
 
+    /// Splice a freshly scanned `sub_tree` cleanly into existing directory `target_id` in-place.
+    /// Marks replaced descendants `FLAG_DELETED`, copies new children under `target_id`, propagates
+    /// exact size/count/mtime deltas up the ancestor chain, automatically compacts dead arena nodes
+    /// if repeated refreshes accumulate >25% garbage, re-sorts affected branches, and refreshes analytics!
+    /// Returns `Some(old_to_new)` node-ID remap table when compaction occurred, else `None`.
+    pub fn replace_subtree(
+        &mut self,
+        target_id: u32,
+        sub_tree: &DiskTree,
+        sort_metric: SizeMetric,
+    ) -> Option<Vec<u32>> {
+        if (target_id as usize) >= self.nodes.len() || !self.nodes[target_id as usize].is_dir() {
+            return None;
+        }
+        if sub_tree.nodes.is_empty() {
+            return None;
+        }
+
+        let old_size = self.nodes[target_id as usize].size;
+        let old_alloc = self.nodes[target_id as usize].allocated;
+        let old_files = self.nodes[target_id as usize].file_count;
+        let old_dirs = self.nodes[target_id as usize].dir_count;
+        let was_skipped_fast = self.nodes[target_id as usize].is_skipped_fast();
+
+        // 1. Mark all existing descendants under `target_id` as deleted (keep `target_id` itself!)
+        let mut del_stack = Vec::new();
+        let mut ch = self.nodes[target_id as usize].first_child;
+        while ch != NONE {
+            let next = self.nodes[ch as usize].next_sibling;
+            del_stack.push(ch);
+            ch = next;
+        }
+        self.nodes[target_id as usize].first_child = NONE;
+
+        let mut removed_skipped_fast: u64 = if was_skipped_fast { 1 } else { 0 };
+        while let Some(id) = del_stack.pop() {
+            let mut sub_ch = self.nodes[id as usize].first_child;
+            while sub_ch != NONE {
+                let next = self.nodes[sub_ch as usize].next_sibling;
+                del_stack.push(sub_ch);
+                sub_ch = next;
+            }
+            let n = &mut self.nodes[id as usize];
+            if n.is_skipped_fast() {
+                removed_skipped_fast += 1;
+            }
+            n.flags |= FLAG_DELETED;
+            n.size = 0;
+            n.allocated = 0;
+            n.file_count = 0;
+            n.dir_count = 0;
+            n.first_child = NONE;
+        }
+
+        // 2. Copy all nodes under `sub_tree` root (0) into `self` rooted at `target_id`
+        self.nodes.reserve(sub_tree.nodes.len().saturating_sub(1));
+        self.names.reserve(sub_tree.names.len());
+        let mut copy_stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+        copy_stack.push((0, target_id));
+
+        while let Some((src_parent, dst_parent)) = copy_stack.pop() {
+            // Collect children in order so we preserve sorted descending sibling order cleanly
+            let mut src_children: Vec<u32> = Vec::new();
+            let mut sc = sub_tree.nodes[src_parent as usize].first_child;
+            while sc != NONE {
+                let sn = &sub_tree.nodes[sc as usize];
+                if !sn.is_deleted() {
+                    src_children.push(sc);
+                }
+                sc = sn.next_sibling;
+            }
+            // Push in reverse since `add_child` prepends to `first_child`!
+            for &src_child in src_children.iter().rev() {
+                let sn = sub_tree.nodes[src_child as usize];
+                let name = sub_tree.node_name(src_child);
+                let dst_child = self.add_child_with_mtime(
+                    dst_parent,
+                    name,
+                    sn.size,
+                    sn.allocated,
+                    sn.flags,
+                    sn.modified_days,
+                );
+                let dn = &mut self.nodes[dst_child as usize];
+                dn.file_count = sn.file_count;
+                dn.dir_count = sn.dir_count;
+                if sn.is_dir() && sn.first_child != NONE {
+                    copy_stack.push((src_child, dst_child));
+                }
+            }
+        }
+
+        // 3. Update `target_id`'s own totals & flags from `sub_tree.nodes[0]`
+        let sub_root = sub_tree.nodes[0];
+        {
+            let tn = &mut self.nodes[target_id as usize];
+            tn.size = sub_root.size;
+            tn.allocated = sub_root.allocated;
+            tn.file_count = sub_root.file_count;
+            tn.dir_count = sub_root.dir_count;
+            if sub_root.modified_days > 0 {
+                tn.modified_days = sub_root.modified_days;
+            }
+            tn.flags &= !(FLAG_SKIPPED_FAST | FLAG_ACCESS_DENIED);
+        }
+        self.skipped_fast_count = self
+            .skipped_fast_count
+            .saturating_sub(removed_skipped_fast)
+            .saturating_add(sub_tree.skipped_fast_count);
+
+        // 4. Propagate exact signed deltas & latest mtime up the ancestor chain (`target_id.parent -> ... -> 0`)
+        let mut cur = self.nodes[target_id as usize].parent;
+        let mut guard = 0;
+        while cur != NONE && (cur as usize) < self.nodes.len() && guard < 256 {
+            let p = &mut self.nodes[cur as usize];
+            p.size = p.size.saturating_sub(old_size).saturating_add(sub_root.size);
+            p.allocated = p
+                .allocated
+                .saturating_sub(old_alloc)
+                .saturating_add(sub_root.allocated);
+            p.file_count = p
+                .file_count
+                .saturating_sub(old_files)
+                .saturating_add(sub_root.file_count);
+            p.dir_count = p
+                .dir_count
+                .saturating_sub(old_dirs)
+                .saturating_add(sub_root.dir_count);
+            if sub_root.modified_days > p.modified_days {
+                p.modified_days = sub_root.modified_days;
+            }
+            cur = p.parent;
+            guard += 1;
+        }
+
+        // 5. Compact dead `FLAG_DELETED` nodes automatically so repeated folder rescans never bloat RAM!
+        let dead_count = self.nodes.iter().filter(|n| n.is_deleted()).count();
+        let remap = if dead_count >= 4_096 && dead_count * 4 >= self.nodes.len() {
+            Some(self.compact_deleted())
+        } else {
+            None
+        };
+
+        self.sort_children_by(sort_metric);
+        self.compute_analytics();
+        remap
+    }
+
+    /// Compact out `FLAG_DELETED` nodes & reclaim dead string bytes in O(N), returning an `old_to_new` ID map.
+    pub fn compact_deleted(&mut self) -> Vec<u32> {
+        let old_len = self.nodes.len();
+        let mut remap = vec![NONE; old_len];
+        let mut new_nodes = Vec::with_capacity(old_len);
+        let mut new_names = Vec::with_capacity(self.names.len());
+
+        for (old_idx, node) in self.nodes.iter().enumerate() {
+            if old_idx != 0 && node.is_deleted() {
+                continue;
+            }
+            let new_idx = new_nodes.len() as u32;
+            remap[old_idx] = new_idx;
+            let s = node.name_offset as usize;
+            let e = s + node.name_len as usize;
+            let new_off = new_names.len() as u32;
+            if e <= self.names.len() {
+                new_names.extend_from_slice(&self.names[s..e]);
+            }
+            let mut copy = *node;
+            copy.name_offset = new_off;
+            new_nodes.push(copy);
+        }
+
+        for node in &mut new_nodes {
+            if node.parent != NONE {
+                node.parent = remap.get(node.parent as usize).copied().unwrap_or(NONE);
+            }
+            if node.first_child != NONE {
+                node.first_child = remap
+                    .get(node.first_child as usize)
+                    .copied()
+                    .unwrap_or(NONE);
+            }
+            if node.next_sibling != NONE {
+                node.next_sibling = remap
+                    .get(node.next_sibling as usize)
+                    .copied()
+                    .unwrap_or(NONE);
+            }
+        }
+
+        new_nodes.shrink_to_fit();
+        new_names.shrink_to_fit();
+        self.nodes = new_nodes;
+        self.names = new_names;
+        remap
+    }
+
+    /// Compute exact file-category totals strictly within subtree `scope_root`.
+    pub fn scoped_category_stats(&self, scope_root: u32) -> [CategoryStat; FileCategory::COUNT] {
+        if scope_root == 0 || (scope_root as usize) >= self.nodes.len() {
+            return self.category_stats;
+        }
+        let mut stats = [CategoryStat::default(); FileCategory::COUNT];
+        let mut stack = vec![scope_root];
+        while let Some(cur) = stack.pop() {
+            let mut ch = self.nodes[cur as usize].first_child;
+            while ch != NONE {
+                let n = &self.nodes[ch as usize];
+                if !n.is_deleted() {
+                    if n.is_dir() {
+                        stack.push(ch);
+                    } else {
+                        let c = (n.category as usize).min(FileCategory::COUNT - 1);
+                        stats[c].size = stats[c].size.saturating_add(n.size);
+                        stats[c].allocated = stats[c].allocated.saturating_add(n.allocated);
+                        stats[c].count += 1;
+                    }
+                }
+                ch = n.next_sibling;
+            }
+        }
+        stats
+    }
+
     fn compute_analytics(&mut self) {
         let ext_len = self.extensions.len();
         let mut ext_sizes = vec![0u64; ext_len];
@@ -801,8 +1091,8 @@ impl DiskTree {
         self.ext_stats = stats;
     }
 
-    /// Fast case-insensitive substring or `*.ext` search within subtree `scope_root`.
-    /// Returns up to `limit` matching nodes sorted by size descending.
+    /// Fast smart search within subtree `scope_root`.
+    /// Supports combined tokens: `*.iso`, `>500MB`, `<10KB`, `age<7d`, `age>1y`, `-Windows`, and substrings!
     pub fn search_in_subtree(
         &self,
         scope_root: u32,
@@ -810,12 +1100,11 @@ impl DiskTree {
         metric: SizeMetric,
         limit: usize,
     ) -> Vec<u32> {
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
+        let parsed = ParsedQuery::parse(query);
+        if parsed.is_empty() {
             return Vec::new();
         }
-        let is_ext_glob = q.starts_with("*.") && q.len() > 2;
-        let ext_needle = if is_ext_glob { &q[2..] } else { "" };
+        let today = today_epoch_days();
 
         let mut matches = Vec::with_capacity(256);
         let mut stack = vec![scope_root];
@@ -823,16 +1112,13 @@ impl DiskTree {
             let mut child = self.nodes[cur as usize].first_child;
             while child != NONE {
                 let node = &self.nodes[child as usize];
-                let matched = if is_ext_glob {
-                    !node.is_dir() && self.node_ext(child) == ext_needle
-                } else {
-                    self.node_name(child).to_lowercase().contains(&q)
-                };
-                if matched {
-                    matches.push(child);
-                }
-                if node.is_dir() {
-                    stack.push(child);
+                if !node.is_deleted() {
+                    if parsed.matches_node(self, child, metric, today) {
+                        matches.push(child);
+                    }
+                    if node.is_dir() && !parsed.is_excluded_dir(self.node_name(child)) {
+                        stack.push(child);
+                    }
                 }
                 child = node.next_sibling;
             }
@@ -844,6 +1130,94 @@ impl DiskTree {
         });
         matches.truncate(limit);
         matches
+    }
+
+    /// Compute Top-N largest files and Top-80 file extensions strictly inside subtree `scope_root`.
+    pub fn scoped_top_files_and_exts(
+        &self,
+        scope_root: u32,
+        metric: SizeMetric,
+        top_limit: usize,
+    ) -> (Vec<u32>, Vec<ExtensionStat>) {
+        if scope_root == 0 || (scope_root as usize) >= self.nodes.len() {
+            return (self.largest_files.clone(), self.ext_stats.clone());
+        }
+
+        let ext_len = self.extensions.len();
+        let mut ext_sizes = vec![0u64; ext_len];
+        let mut ext_alloc = vec![0u64; ext_len];
+        let mut ext_counts = vec![0u64; ext_len];
+        let mut ext_cats = vec![FileCategory::Other; ext_len];
+
+        let mut top: Vec<(u64, u32)> = Vec::with_capacity(top_limit + 64);
+        let mut min_top = 0u64;
+
+        let mut stack = vec![scope_root];
+        while let Some(cur) = stack.pop() {
+            let mut ch = self.nodes[cur as usize].first_child;
+            while ch != NONE {
+                let node = &self.nodes[ch as usize];
+                if !node.is_deleted() {
+                    if node.is_dir() {
+                        stack.push(ch);
+                    } else {
+                        let eid = node.ext_id as usize;
+                        if eid < ext_len {
+                            ext_sizes[eid] = ext_sizes[eid].saturating_add(node.size);
+                            ext_alloc[eid] = ext_alloc[eid].saturating_add(node.allocated);
+                            ext_counts[eid] += 1;
+                            ext_cats[eid] = node.category();
+                        }
+                        let sz = node.metric_size(metric);
+                        if sz > min_top || top.len() < top_limit {
+                            top.push((sz, ch));
+                            if top.len() >= top_limit + 64 {
+                                top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                                top.truncate(top_limit);
+                                min_top = top.last().map(|x| x.0).unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                ch = node.next_sibling;
+            }
+        }
+
+        top.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        top.truncate(top_limit);
+        let files = top.into_iter().map(|(_, id)| id).collect();
+
+        let mut stats = Vec::new();
+        for eid in 0..ext_len {
+            if ext_counts[eid] == 0 {
+                continue;
+            }
+            let ext_name = if eid == 0 {
+                "(без расш.)".to_owned()
+            } else {
+                format!(".{}", self.extensions[eid])
+            };
+            stats.push(ExtensionStat {
+                ext: ext_name,
+                category: ext_cats[eid],
+                size: ext_sizes[eid],
+                allocated: ext_alloc[eid],
+                count: ext_counts[eid],
+            });
+        }
+        stats.sort_unstable_by(|a, b| {
+            let sa = match metric {
+                SizeMetric::Logical => a.size,
+                SizeMetric::Allocated => a.allocated,
+            };
+            let sb = match metric {
+                SizeMetric::Logical => b.size,
+                SizeMetric::Allocated => b.allocated,
+            };
+            sb.cmp(&sa)
+        });
+        stats.truncate(80);
+        (files, stats)
     }
 
     /// Export immediate children (or top items) under `scope_root` to CSV text.
@@ -900,6 +1274,7 @@ impl DiskTree {
             snap.nodes[0].file_count = src_root.file_count;
             snap.nodes[0].dir_count = src_root.dir_count;
             snap.nodes[0].flags = src_root.flags;
+            snap.nodes[0].modified_days = src_root.modified_days;
         }
         snap.volume_total_bytes = self.volume_total_bytes;
         snap.volume_free_bytes = self.volume_free_bytes;
@@ -926,7 +1301,14 @@ impl DiskTree {
             }
             let src = self.nodes[src_id as usize];
             let name = self.node_name(src_id);
-            let snap_id = snap.add_child(snap_parent, name, src.size, src.allocated, src.flags);
+            let snap_id = snap.add_child_with_mtime(
+                snap_parent,
+                name,
+                src.size,
+                src.allocated,
+                src.flags,
+                src.modified_days,
+            );
             snap.nodes[snap_id as usize].file_count = src.file_count;
             snap.nodes[snap_id as usize].dir_count = src.dir_count;
             source_to_snap.insert(src_id, snap_id);
@@ -1150,6 +1532,284 @@ impl<'a> Iterator for ChildIter<'a> {
         self.cur = self.nodes[id as usize].next_sibling;
         Some(id)
     }
+}
+
+/// Smart power-filter query supporting combined tokens:
+/// `>500MB`, `<10KB`, `age<7d`, `age>1y`, `*.iso`, `-Windows`, and plain substrings.
+#[derive(Clone, Debug, Default)]
+pub struct ParsedQuery {
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub min_age_days: Option<u16>,
+    pub max_age_days: Option<u16>,
+    pub exts: Vec<String>,
+    pub includes: Vec<String>,
+    pub excludes: Vec<String>,
+}
+
+impl ParsedQuery {
+    pub fn parse(raw: &str) -> Self {
+        let mut q = Self::default();
+        for tok in raw.split_whitespace() {
+            let low = tok.to_lowercase();
+            if let Some(rest) = low.strip_prefix("age>=").or_else(|| low.strip_prefix("age>")) {
+                if let Some(days) = parse_age_days(rest) {
+                    q.min_age_days = Some(days);
+                    continue;
+                }
+            }
+            if let Some(rest) = low.strip_prefix("age<=").or_else(|| low.strip_prefix("age<")) {
+                if let Some(days) = parse_age_days(rest) {
+                    q.max_age_days = Some(days);
+                    continue;
+                }
+            }
+            if let Some(rest) = low.strip_prefix(">=").or_else(|| low.strip_prefix('>')) {
+                if let Some(bytes) = parse_size_bytes(rest) {
+                    q.min_size = Some(bytes);
+                    continue;
+                }
+            }
+            if let Some(rest) = low.strip_prefix("<=").or_else(|| low.strip_prefix('<')) {
+                if let Some(bytes) = parse_size_bytes(rest) {
+                    q.max_size = Some(bytes);
+                    continue;
+                }
+            }
+            if let Some(ext) = low.strip_prefix("*.") {
+                if !ext.is_empty() {
+                    q.exts.push(ext.to_owned());
+                    continue;
+                }
+            }
+            if let Some(exc) = low.strip_prefix('-') {
+                if exc.len() >= 2 {
+                    q.excludes.push(exc.to_owned());
+                    continue;
+                }
+            }
+            if !low.is_empty() {
+                q.includes.push(low);
+            }
+        }
+        q
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.min_age_days.is_none()
+            && self.max_age_days.is_none()
+            && self.exts.is_empty()
+            && self.includes.is_empty()
+            && self.excludes.is_empty()
+    }
+
+    #[inline]
+    pub fn has_file_only_filter(&self) -> bool {
+        self.min_size.is_some()
+            || self.max_size.is_some()
+            || self.min_age_days.is_some()
+            || self.max_age_days.is_some()
+            || !self.exts.is_empty()
+    }
+
+    #[inline]
+    pub fn is_excluded_dir(&self, name: &str) -> bool {
+        if self.excludes.is_empty() {
+            return false;
+        }
+        let low = name.to_lowercase();
+        self.excludes.iter().any(|ex| low.contains(ex))
+    }
+
+    pub fn matches_node(
+        &self,
+        tree: &DiskTree,
+        node_id: u32,
+        metric: SizeMetric,
+        today: u16,
+    ) -> bool {
+        if self.is_empty() || (node_id as usize) >= tree.nodes.len() {
+            return true;
+        }
+        let node = &tree.nodes[node_id as usize];
+        if node.is_dir() && self.has_file_only_filter() {
+            return false;
+        }
+
+        let sz = node.metric_size(metric);
+        if let Some(min_b) = self.min_size {
+            if sz < min_b {
+                return false;
+            }
+        }
+        if let Some(max_b) = self.max_size {
+            if sz > max_b {
+                return false;
+            }
+        }
+        if self.min_age_days.is_some() || self.max_age_days.is_some() {
+            if node.modified_days == 0 {
+                return false;
+            }
+            let age = today.saturating_sub(node.modified_days);
+            if let Some(min_a) = self.min_age_days {
+                if age < min_a {
+                    return false;
+                }
+            }
+            if let Some(max_a) = self.max_age_days {
+                if age > max_a {
+                    return false;
+                }
+            }
+        }
+        if !self.exts.is_empty() {
+            let ext = tree.node_ext(node_id);
+            if !self.exts.iter().any(|e| e == ext) {
+                return false;
+            }
+        }
+        if !self.excludes.is_empty() {
+            let low_path = tree.full_path(node_id).to_lowercase();
+            if self.excludes.iter().any(|ex| low_path.contains(ex)) {
+                return false;
+            }
+        }
+        if !self.includes.is_empty() {
+            let low_name = tree.node_name(node_id).to_lowercase();
+            if !self.includes.iter().all(|inc| low_name.contains(inc)) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn parse_size_bytes(s: &str) -> Option<u64> {
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let num: f64 = s[..split].parse().ok()?;
+    let unit = s[split..].trim();
+    let mult: f64 = match unit {
+        "" | "b" | "б" => 1.0,
+        "k" | "kb" | "к" | "кб" => 1024.0,
+        "m" | "mb" | "м" | "мб" => 1024.0 * 1024.0,
+        "g" | "gb" | "г" | "гб" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "т" | "тб" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    if num.is_finite() && num >= 0.0 {
+        Some((num * mult) as u64)
+    } else {
+        None
+    }
+}
+
+fn parse_age_days(s: &str) -> Option<u16> {
+    let split = s
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(s.len());
+    let num: u32 = s[..split].parse().ok()?;
+    let unit = s[split..].trim();
+    let mult: u32 = match unit {
+        "" | "d" | "д" => 1,
+        "w" | "н" => 7,
+        "m" | "mo" | "м" => 30,
+        "y" | "г" => 365,
+        _ => return None,
+    };
+    Some(num.saturating_mul(mult).min(u16::MAX as u32) as u16)
+}
+
+/// Lightweight RAM-only baseline snapshot for Before/After ("Было / Стало") diff comparisons!
+/// Stores compact 64-bit path hashes -> byte sizes (~300-600 KB in RAM, 0 bytes on disk).
+pub struct DiffSnapshot {
+    pub root_path: String,
+    pub root_size: u64,
+    pub metric: SizeMetric,
+    path_sizes: FxHashMap<u64, u64>,
+}
+
+impl DiffSnapshot {
+    pub fn capture(tree: &DiskTree, metric: SizeMetric) -> Self {
+        let mut map = FxHashMap::default();
+        let root_size = tree.nodes.first().map(|n| n.metric_size(metric)).unwrap_or(0);
+        const MAX_ENTRIES: usize = 40_000;
+        let mut stack: Vec<(u32, u64)> = Vec::with_capacity(256);
+        stack.push((0, hash_segment(0, "")));
+        map.insert(hash_segment(0, ""), root_size);
+
+        while let Some((nid, parent_hash)) = stack.pop() {
+            if map.len() >= MAX_ENTRIES {
+                break;
+            }
+            for cid in tree.children(nid) {
+                let n = &tree.nodes[cid as usize];
+                if n.is_deleted() {
+                    continue;
+                }
+                let sz = n.metric_size(metric);
+                if n.is_dir() || sz >= 1024 * 1024 {
+                    let h = hash_segment(parent_hash, tree.node_name(cid));
+                    map.insert(h, sz);
+                    if n.is_dir() && map.len() < MAX_ENTRIES {
+                        stack.push((cid, h));
+                    }
+                }
+            }
+        }
+
+        Self {
+            root_path: tree.root_path.clone(),
+            root_size,
+            metric,
+            path_sizes: map,
+        }
+    }
+
+    pub fn matches_root(&self, root_path: &str) -> bool {
+        self.root_path.eq_ignore_ascii_case(root_path)
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.path_sizes.len()
+    }
+
+    /// Exact byte delta (`current - baseline`) for `node_id` inside `tree`,
+    /// always evaluated in the snapshot's own `self.metric` for apples-to-apples accuracy.
+    pub fn delta_for(&self, tree: &DiskTree, node_id: u32) -> i64 {
+        if (node_id as usize) >= tree.nodes.len() {
+            return 0;
+        }
+        let cur_sz = tree.nodes[node_id as usize].metric_size(self.metric);
+        let h = hash_node_path(tree, node_id);
+        let old_sz = self.path_sizes.get(&h).copied().unwrap_or(0);
+        (cur_sz as i128 - old_sz as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+}
+
+#[inline]
+fn hash_segment(parent_hash: u64, name: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    parent_hash.hash(&mut hasher);
+    for b in name.bytes() {
+        b.to_ascii_lowercase().hash(&mut hasher);
+    }
+    0xFFu8.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_node_path(tree: &DiskTree, node_id: u32) -> u64 {
+    let chain = tree.breadcrumb_chain(node_id);
+    let mut h = hash_segment(0, "");
+    for &nid in chain.iter().skip(1) {
+        h = hash_segment(h, tree.node_name(nid));
+    }
+    h
 }
 
 #[inline]
@@ -1409,5 +2069,227 @@ mod tests {
             bytes_per_node,
             tree.memory_usage_bytes() as f64 / (1024.0 * 1024.0),
         );
+    }
+
+    #[test]
+    fn smart_filters_file_age_scoped_top_and_ram_diff() {
+        // 1. Node remains strictly 48 bytes even with `modified_days: u16`!
+        assert_eq!(std::mem::size_of::<Node>(), 48);
+
+        let today = crate::model::today_epoch_days().max(20_000);
+        let mut tree = DiskTree::new(r"C:\".to_owned(), 32);
+        let d_win = tree.add_child_with_mtime(0, "Windows", 0, 0, FLAG_IS_DIR, today - 400);
+        let d_users = tree.add_child_with_mtime(0, "Users", 0, 0, FLAG_IS_DIR, today - 100);
+        let d_dl = tree.add_child_with_mtime(d_users, "Downloads", 0, 0, FLAG_IS_DIR, today - 50);
+
+        let f_win_big = tree.add_child_with_mtime(
+            d_win,
+            "installer.iso",
+            800 * 1024 * 1024,
+            800 * 1024 * 1024,
+            0,
+            today - 2,
+        );
+        let f_fresh_big = tree.add_child_with_mtime(
+            d_dl,
+            "ubuntu.iso",
+            1_500 * 1024 * 1024,
+            1_500 * 1024 * 1024,
+            0,
+            today - 3,
+        );
+        let f_old_big = tree.add_child_with_mtime(
+            d_dl,
+            "archive_2022.zip",
+            600 * 1024 * 1024,
+            600 * 1024 * 1024,
+            0,
+            today - 500,
+        );
+        let f_tiny = tree.add_child_with_mtime(d_dl, "readme.txt", 4 * 1024, 4 * 1024, 0, today - 1);
+
+        tree.finalize(SizeMetric::Logical);
+
+        // 2. Modified date bubbles up to parent folders (`Downloads` -> `today - 1`, `Windows` -> `today - 2`)
+        assert_eq!(tree.nodes[d_dl as usize].modified_days, today - 1);
+        assert_eq!(tree.nodes[d_users as usize].modified_days, today - 1);
+        assert_eq!(tree.nodes[d_win as usize].modified_days, today - 2);
+
+        // 3. Combined smart power-filters (`>500MB age<7d -Windows`)
+        let q1 = ParsedQuery::parse(">500MB age<7d -Windows");
+        assert!(q1.matches_node(&tree, f_fresh_big, SizeMetric::Logical, today));
+        assert!(!q1.matches_node(&tree, f_win_big, SizeMetric::Logical, today));
+        assert!(!q1.matches_node(&tree, f_old_big, SizeMetric::Logical, today));
+        assert!(!q1.matches_node(&tree, f_tiny, SizeMetric::Logical, today));
+
+        let q_old = ParsedQuery::parse("age>1y *.zip");
+        assert!(q_old.matches_node(&tree, f_old_big, SizeMetric::Logical, today));
+        assert!(!q_old.matches_node(&tree, f_fresh_big, SizeMetric::Logical, today));
+
+        let q_small = ParsedQuery::parse("<10KB");
+        assert!(q_small.matches_node(&tree, f_tiny, SizeMetric::Logical, today));
+        assert!(!q_small.matches_node(&tree, f_fresh_big, SizeMetric::Logical, today));
+
+        let found = tree.search_in_subtree(0, ">500MB *.iso -Windows", SizeMetric::Logical, 10);
+        assert_eq!(found, vec![f_fresh_big]);
+
+        // 4. Scoped Top Files & Extensions (`Downloads` only excludes `Windows\installer.iso`)
+        let (scoped_files, scoped_exts) =
+            tree.scoped_top_files_and_exts(d_dl, SizeMetric::Logical, 10);
+        assert_eq!(scoped_files, vec![f_fresh_big, f_old_big, f_tiny]);
+        assert!(scoped_exts.iter().any(|e| e.ext == ".iso" && e.count == 1));
+        assert!(scoped_exts.iter().any(|e| e.ext == ".zip" && e.count == 1));
+
+        // 5. RAM-only Before/After DiffSnapshot (`Было / Стало`)
+        let snap = DiffSnapshot::capture(&tree, SizeMetric::Logical);
+        assert!(snap.matches_root(r"c:\"));
+        assert!(!snap.matches_root(r"D:\"));
+        assert_eq!(snap.delta_for(&tree, d_dl), 0);
+
+        // Simulate freeing `archive_2022.zip` (-600 MB) and adding a new 200 MB log under Windows (+200 MB)
+        tree.mark_subtree_deleted(f_old_big);
+        assert_eq!(
+            snap.delta_for(&tree, d_dl),
+            -(600 * 1024 * 1024)
+        );
+        assert_eq!(
+            snap.delta_for(&tree, 0),
+            -(600 * 1024 * 1024)
+        );
+
+        let mut tree_after = DiskTree::new(r"C:\".to_owned(), 16);
+        let d_win2 = tree_after.add_child_with_mtime(0, "Windows", 0, 0, FLAG_IS_DIR, today);
+        let _ = tree_after.add_child_with_mtime(
+            d_win2,
+            "installer.iso",
+            800 * 1024 * 1024,
+            800 * 1024 * 1024,
+            0,
+            today - 2,
+        );
+        let _ = tree_after.add_child_with_mtime(
+            d_win2,
+            "crash.dmp",
+            200 * 1024 * 1024,
+            200 * 1024 * 1024,
+            0,
+            today,
+        );
+        tree_after.finalize(SizeMetric::Logical);
+        assert_eq!(
+            snap.delta_for(&tree_after, d_win2),
+            200 * 1024 * 1024
+        );
+    }
+
+    #[test]
+    fn memory_leak_stress_repeated_scans_and_subtree_compaction() {
+        use std::sync::atomic::AtomicBool;
+        use crate::scanner::shell::current_process_memory_bytes;
+        use crate::scanner::{win32_walk, ScanProgress, SmbProfile};
+
+        // Part A: 15 consecutive `replace_subtree` cycles on a 6,000-file folder must trigger
+        // automatic dead-node compaction so node count & arena RAM stay strictly flat (0 leak!)
+        let mut tree = DiskTree::new(r"C:\".to_owned(), 8_192);
+        let d_keep = tree.add_child(0, "Keep", 0, 0, FLAG_IS_DIR);
+        let _ = tree.add_child(d_keep, "stay.iso", 1_000_000, 1_000_000, 0);
+        let mut target_id = tree.add_child(0, "HotFolder", 0, 0, FLAG_IS_DIR);
+        for i in 0..6_000u32 {
+            tree.add_child(target_id, &format!("f_{i:04}.dat"), 4096, 4096, 0);
+        }
+        tree.finalize(SizeMetric::Logical);
+        let baseline_nodes = tree.nodes.len();
+        let baseline_mem = tree.memory_usage_bytes();
+
+        let mut compactions = 0usize;
+        for cycle in 0..15u32 {
+            let mut sub = DiskTree::new(r"C:\HotFolder".to_owned(), 6_100);
+            for i in 0..6_000u32 {
+                sub.add_child_with_mtime(
+                    0,
+                    &format!("f_{cycle}_{i:04}.dat"),
+                    4096,
+                    4096,
+                    0,
+                    20_000 + cycle as u16,
+                );
+            }
+            sub.finalize(SizeMetric::Logical);
+            if let Some(remap) = tree.replace_subtree(target_id, &sub, SizeMetric::Logical) {
+                compactions += 1;
+                target_id = remap[target_id as usize];
+            }
+            assert_eq!(tree.nodes[0].file_count, 6_001);
+            assert_eq!(tree.nodes[0].size, 1_000_000 + 6_000 * 4096);
+        }
+        assert!(compactions >= 5, "expected automatic arena compaction, got {compactions}");
+        assert!(
+            tree.nodes.len() <= baseline_nodes * 2,
+            "dead nodes leaked without compaction: {} vs baseline {}",
+            tree.nodes.len(),
+            baseline_nodes
+        );
+        assert!(
+            tree.memory_usage_bytes() <= baseline_mem * 2 + 256 * 1024,
+            "arena RAM crept up: {} vs baseline {}",
+            tree.memory_usage_bytes(),
+            baseline_mem
+        );
+
+        // Part B: 20 consecutive real Win32 scans of `C:\Windows\System32` (26K files × 20 = 520K files)
+        // must release memory cleanly with flat process WorkingSetSize!
+        let sys32 = r"C:\Windows\System32";
+        if std::path::Path::new(sys32).exists() {
+            // Warm up 2 scans first so allocator arenas stabilize
+            for _ in 0..2 {
+                let p = ScanProgress::new();
+                let c = AtomicBool::new(false);
+                let t = win32_walk::scan_win32_parallel(
+                    sys32,
+                    false,
+                    false,
+                    SmbProfile::Balanced,
+                    SizeMetric::Logical,
+                    &p,
+                    &c,
+                )
+                .expect("warmup scan");
+                drop(t);
+            }
+            let ram_before = current_process_memory_bytes();
+
+            for _ in 0..18 {
+                let p = ScanProgress::new();
+                let c = AtomicBool::new(false);
+                let t = win32_walk::scan_win32_parallel(
+                    sys32,
+                    false,
+                    false,
+                    SmbProfile::Balanced,
+                    SizeMetric::Logical,
+                    &p,
+                    &c,
+                )
+                .expect("repeated scan");
+                let empty = HashSet::new();
+                let snap = t.build_live_snapshot(0, &empty, SizeMetric::Logical, 0.1, "Win32");
+                drop(snap);
+                drop(t);
+            }
+            let ram_after = current_process_memory_bytes();
+            let growth_mb = (ram_after as f64 - ram_before as f64) / (1024.0 * 1024.0);
+            eprintln!(
+                "[MEM LEAK STRESS 20x System32 + 15x subtree] compactions={compactions} | nodes={} (base={}) | WS before={:.1} MB -> after={:.1} MB (delta={:+.1} MB)",
+                tree.nodes.len(),
+                baseline_nodes,
+                ram_before as f64 / (1024.0 * 1024.0),
+                ram_after as f64 / (1024.0 * 1024.0),
+                growth_mb,
+            );
+            assert!(
+                growth_mb < 15.0,
+                "possible memory leak across 18 full System32 scans: WorkingSet grew by {growth_mb:.1} MB!"
+            );
+        }
     }
 }

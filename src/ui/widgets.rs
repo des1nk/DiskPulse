@@ -41,6 +41,9 @@ pub enum VectorIcon {
     Stop,
     Close,
     Drive,
+    Clock,
+    Pin,
+    Compare,
 }
 
 /// Paint a crisp, mathematically centered procedural vector icon at `center` with `bg_mask`
@@ -313,6 +316,34 @@ pub fn draw_vector_icon(
             painter.rect_stroke(r, CornerRadius::same(2), thin, StrokeKind::Inside);
             painter.line_segment([Pos2::new(c.x - 5.2 * s, c.y + 0.8 * s), Pos2::new(c.x + 5.2 * s, c.y + 0.8 * s)], thin);
             painter.circle_filled(Pos2::new(c.x + 3.0 * s, c.y + 2.2 * s), 0.9 * s, color);
+        }
+        VectorIcon::Clock => {
+            painter.circle_stroke(c, 5.3 * s, thin);
+            painter.line_segment([c, Pos2::new(c.x, c.y - 3.3 * s)], stroke);
+            painter.line_segment([c, Pos2::new(c.x + 2.7 * s, c.y + 1.5 * s)], stroke);
+        }
+        VectorIcon::Pin => {
+            // Crisp snapshot camera / frame with center lens dot
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - 5.4 * s, c.y - 3.2 * s),
+                Pos2::new(c.x + 5.4 * s, c.y + 4.4 * s),
+            );
+            let top_cap = Rect::from_min_max(
+                Pos2::new(c.x - 2.3 * s, c.y - 5.0 * s),
+                Pos2::new(c.x + 2.3 * s, c.y - 3.0 * s),
+            );
+            painter.rect_filled(top_cap, CornerRadius::same(1), color);
+            painter.rect_stroke(body, CornerRadius::same(2), thin, StrokeKind::Inside);
+            painter.circle_stroke(Pos2::new(c.x, c.y + 0.6 * s), 2.1 * s, thin);
+        }
+        VectorIcon::Compare => {
+            // Crisp mathematical Delta (Δ) triangle for Before/After Diff mode
+            let tri = vec![
+                Pos2::new(c.x, c.y - 5.2 * s),
+                Pos2::new(c.x + 5.6 * s, c.y + 4.6 * s),
+                Pos2::new(c.x - 5.6 * s, c.y + 4.6 * s),
+            ];
+            painter.add(Shape::closed_line(tri, stroke));
         }
     }
 }

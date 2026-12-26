@@ -4,14 +4,16 @@ use eframe::egui::{
 };
 
 use crate::model::{
-    format_bytes, format_bytes_short, format_count, is_collapsed_node, is_synthetic_node,
-    is_virtual_node, DiskTree, FileCategory, SizeMetric, NONE, VIRTUAL_COLLAPSED, VIRTUAL_FREE,
+    format_bytes, format_bytes_short, format_count, format_date_age, format_delta_bytes,
+    is_collapsed_node, is_synthetic_node, is_virtual_node, DiffSnapshot, DiskTree, FileCategory,
+    ParsedQuery, SizeMetric, NONE, VIRTUAL_COLLAPSED, VIRTUAL_FREE,
 };
 use crate::scanner::shell::is_remote_path;
 use crate::ui::widgets::{draw_vector_icon, VectorIcon};
 use crate::viz::{
-    category_color, darken, lighten, palette::folder_container_color, with_alpha, CollapsedGroup,
-    HoverTracker, LiveTileMorph, ThemeMode, ThemeTokens, TreemapCache, ZoomTransition,
+    age_heatmap_color, category_color, darken, diff_delta_color, lighten,
+    palette::folder_container_color, with_alpha, CollapsedGroup, ColorMode, HoverTracker,
+    LiveTileMorph, ThemeMode, ThemeTokens, TreemapCache, ZoomTransition,
 };
 
 /// User actions triggered by interacting with the Treemap, Sunburst, Tree, or Top Files views.
@@ -31,6 +33,7 @@ pub enum CanvasAction {
     OpenTerminal(u32),
     CopyPath(u32),
     ShowProperties(u32),
+    RescanFolder(u32),
     RequestDelete(u32),
 }
 
@@ -60,6 +63,9 @@ pub struct TreemapViewParams<'a> {
     pub is_live_scanning: bool,
     pub suppress_tooltip: bool,
     pub stable_ids: Option<&'a [u32]>,
+    pub color_mode: ColorMode,
+    pub today_days: u16,
+    pub diff_snapshot: Option<&'a DiffSnapshot>,
 }
 
 /// Render the interactive, nested, cushion-shaded Squarified Treemap with smooth motion transitions.
@@ -280,8 +286,11 @@ pub fn show_treemap_canvas(
         return (actions, animating);
     }
 
-    let query_lower = params.search_query.trim().to_ascii_lowercase();
-    let has_filter = params.filter_category.is_some() || !query_lower.is_empty();
+    let parsed_query = ParsedQuery::parse(params.search_query);
+    let has_filter = params.filter_category.is_some() || !parsed_query.is_empty();
+    let active_diff = params
+        .diff_snapshot
+        .filter(|s| s.matches_root(&params.tree.root_path));
     let zoom_alpha = active_zoom
         .as_ref()
         .map(|z| z.content_alpha())
@@ -354,35 +363,76 @@ pub fn show_treemap_canvas(
         let node = &params.tree.nodes[tile.node_id as usize];
         let name = params.tree.node_name(tile.node_id);
 
-        // Determine filter match
+        // Determine filter match (supports smart queries: >500MB, age<7d, *.iso, -Windows;
+        // leaf-rendered folders stay bright if any descendant matches so users know where to drill!)
         let matches_filter = if !has_filter {
             true
+        } else if node.is_dir() && !tile.has_rendered_children {
+            subtree_has_filter_match(
+                params.tree,
+                tile.node_id,
+                params.filter_category,
+                &parsed_query,
+                params.metric,
+                params.today_days,
+                96,
+            )
         } else {
             let cat_ok = params
                 .filter_category
                 .map(|fc| !node.is_dir() && node.category() == fc)
                 .unwrap_or(true);
-            let search_ok = if query_lower.is_empty() {
-                true
-            } else if let Some(ext) = query_lower.strip_prefix("*.") {
-                !node.is_dir() && params.tree.node_ext(tile.node_id) == ext
-            } else {
-                name.to_lowercase().contains(&query_lower)
-            };
+            let search_ok = parsed_query.is_empty()
+                || parsed_query.matches_node(params.tree, tile.node_id, params.metric, params.today_days);
             cat_ok && search_ok
         };
 
         let is_hovered = highlight_node == Some(tile.node_id);
         let is_selected = params.selected_node == Some(tile.node_id);
 
-        let mut fill = if tile.is_dir {
-            folder_container_color(tile.color_seed, tile.depth, mode)
+        let tile_delta = if params.color_mode == ColorMode::Diff && !tile.has_rendered_children {
+            active_diff.map(|s| s.delta_for(params.tree, tile.node_id))
         } else {
-            let base = category_color(node.category(), mode);
-            let depth_shift = (tile.depth as f32) * 0.06;
-            match mode {
-                ThemeMode::Dark => darken(base, depth_shift),
-                ThemeMode::Light => lighten(base, depth_shift * 0.5),
+            None
+        };
+
+        let mut fill = match params.color_mode {
+            ColorMode::Category => {
+                if tile.is_dir {
+                    folder_container_color(tile.color_seed, tile.depth, mode)
+                } else {
+                    let base = category_color(node.category(), mode);
+                    let depth_shift = (tile.depth as f32) * 0.06;
+                    match mode {
+                        ThemeMode::Dark => darken(base, depth_shift),
+                        ThemeMode::Light => lighten(base, depth_shift * 0.5),
+                    }
+                }
+            }
+            ColorMode::Age => {
+                if tile.has_rendered_children {
+                    folder_container_color(tile.color_seed, tile.depth, mode)
+                } else {
+                    let base = age_heatmap_color(node.modified_days, params.today_days, mode);
+                    let depth_shift = (tile.depth as f32) * 0.04;
+                    match mode {
+                        ThemeMode::Dark => darken(base, depth_shift),
+                        ThemeMode::Light => lighten(base, depth_shift * 0.35),
+                    }
+                }
+            }
+            ColorMode::Diff => {
+                if tile.has_rendered_children {
+                    folder_container_color(tile.color_seed, tile.depth, mode)
+                } else if let Some(d) = tile_delta {
+                    let base = diff_delta_color(d, mode);
+                    match mode {
+                        ThemeMode::Dark => darken(base, (tile.depth as f32) * 0.03),
+                        ThemeMode::Light => base,
+                    }
+                } else {
+                    folder_container_color(tile.color_seed, tile.depth, mode)
+                }
             }
         };
 
@@ -459,17 +509,14 @@ pub fn show_treemap_canvas(
             StrokeKind::Inside,
         );
 
-        // Typography inside tiles
+        // Typography inside tiles (adaptive contrast works across Category, Age & Diff on both themes!)
         let size_bytes = node.metric_size(params.metric);
-        let text_col = match mode {
-            ThemeMode::Dark => Color32::from_rgba_unmultiplied(245, 248, 255, (238.0 * zoom_alpha) as u8),
-            ThemeMode::Light => {
-                if tile.is_dir {
-                    Color32::from_rgba_unmultiplied(20, 28, 44, (235.0 * zoom_alpha) as u8)
-                } else {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, (245.0 * zoom_alpha) as u8)
-                }
-            }
+        let fill_luma =
+            (0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32) / 255.0;
+        let text_col = if fill_luma > 0.62 {
+            Color32::from_rgba_unmultiplied(20, 28, 44, (240.0 * zoom_alpha) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(248, 250, 255, (244.0 * zoom_alpha) as u8)
         };
 
         if tile.has_rendered_children {
@@ -540,7 +587,15 @@ pub fn show_treemap_canvas(
             let tile_painter = painter.with_clip_rect(screen_rect.shrink(1.5));
 
             if screen_rect.height() >= 42.0 {
-                let sz_str = format_bytes_short(size_bytes);
+                let sz_str = if let Some(d) = tile_delta.filter(|&v| v != 0) {
+                    if screen_rect.width() >= 112.0 {
+                        format!("{} ({})", format_bytes_short(size_bytes), format_delta_bytes(d))
+                    } else {
+                        format_delta_bytes(d)
+                    }
+                } else {
+                    format_bytes_short(size_bytes)
+                };
                 let center = screen_rect.center();
                 tile_painter.text(
                     Pos2::new(center.x, center.y - font_sz * 0.58),
@@ -618,6 +673,8 @@ pub fn show_treemap_canvas(
                         tile.node_id,
                         params.metric,
                         params.is_live_scanning,
+                        params.today_days,
+                        active_diff,
                         params.tokens,
                     );
                 }
@@ -626,6 +683,75 @@ pub fn show_treemap_canvas(
     }
 
     (actions, animating)
+}
+
+/// Fast bounded DFS check (`max_visit` nodes) to see whether a leaf-rendered folder contains
+/// at least one matching descendant for the active category/smart query filter.
+fn subtree_has_filter_match(
+    tree: &DiskTree,
+    dir_id: u32,
+    filter_category: Option<FileCategory>,
+    query: &ParsedQuery,
+    metric: SizeMetric,
+    today_days: u16,
+    max_visit: usize,
+) -> bool {
+    if (dir_id as usize) >= tree.nodes.len() {
+        return false;
+    }
+    let root_node = &tree.nodes[dir_id as usize];
+    if query.is_excluded_dir(tree.node_name(dir_id)) {
+        return false;
+    }
+    if let Some(min_sz) = query.min_size {
+        if root_node.metric_size(metric) < min_sz {
+            return false;
+        }
+    }
+    // Plain folder-name match when no file-only filters or category filters are active
+    if filter_category.is_none()
+        && !query.has_file_only_filter()
+        && query.matches_node(tree, dir_id, metric, today_days)
+    {
+        return true;
+    }
+
+    let mut stack = Vec::with_capacity(32);
+    stack.push(dir_id);
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        for cid in tree.children(cur) {
+            visited += 1;
+            if visited > max_visit {
+                return false;
+            }
+            let n = &tree.nodes[cid as usize];
+            if n.is_dir() {
+                if query.is_excluded_dir(tree.node_name(cid)) {
+                    continue;
+                }
+                if let Some(min_sz) = query.min_size {
+                    if n.metric_size(metric) < min_sz {
+                        continue;
+                    }
+                }
+                if filter_category.is_none()
+                    && !query.has_file_only_filter()
+                    && query.matches_node(tree, cid, metric, today_days)
+                {
+                    return true;
+                }
+                stack.push(cid);
+            } else {
+                let cat_ok = filter_category.map(|fc| n.category() == fc).unwrap_or(true);
+                if cat_ok && (query.is_empty() || query.matches_node(tree, cid, metric, today_days))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Draw a sleek floating glass tooltip card that stays cleanly inside `bounds`.
@@ -639,6 +765,8 @@ pub fn paint_rich_tooltip(
     node_id: u32,
     metric: SizeMetric,
     is_live_scanning: bool,
+    today_days: u16,
+    diff_snapshot: Option<&DiffSnapshot>,
     tokens: &ThemeTokens,
 ) {
     if is_virtual_node(node_id) {
@@ -666,9 +794,14 @@ pub fn paint_rich_tooltip(
     let my_size = node.metric_size(metric);
     let pct_cur = (my_size as f64 / cur_total) * 100.0;
     let pct_root = (my_size as f64 / root_total) * 100.0;
+    let has_mtime = node.modified_days > 0;
+    let delta_opt = diff_snapshot
+        .filter(|s| s.matches_root(&tree.root_path))
+        .map(|s| s.delta_for(tree, node_id));
 
-    let card_w = 320.0f32.min(bounds.width() - 24.0);
-    let card_h = if node.is_dir() { 118.0 } else { 104.0 };
+    let card_w = 336.0f32.min(bounds.width() - 24.0);
+    let extra_h = if has_mtime { 17.0 } else { 0.0 };
+    let card_h = (if node.is_dir() { 118.0 } else { 104.0 }) + extra_h;
 
     let mut x = pointer.x + 16.0;
     let mut y = pointer.y + 18.0;
@@ -698,6 +831,7 @@ pub fn paint_rich_tooltip(
         Stroke::new(1.0_f32, tokens.border_strong),
         StrokeKind::Inside,
     );
+    let painter = painter.with_clip_rect(card_rect.shrink(2.0));
 
     let pad = 11.0;
     let cat_col = category_color(node.category(), tokens.mode);
@@ -761,7 +895,7 @@ pub fn paint_rich_tooltip(
         tokens.accent,
     );
 
-    // Metrics row 2: Allocated size on disk
+    // Metrics row 2: Allocated size on disk + optional Before/After Diff delta
     painter.text(
         Pos2::new(card_rect.min.x + pad, div_y + 32.0),
         Align2::LEFT_CENTER,
@@ -769,11 +903,46 @@ pub fn paint_rich_tooltip(
         FontId::proportional(11.5),
         tokens.text_secondary,
     );
+    if let Some(delta) = delta_opt {
+        let (delta_str, delta_col) = if delta > 0 {
+            (format!("Δ {}", format_delta_bytes(delta)), tokens.danger)
+        } else if delta < 0 {
+            (format!("Δ {}", format_delta_bytes(delta)), tokens.success)
+        } else {
+            ("Δ 0 Б".to_owned(), tokens.text_muted)
+        };
+        painter.text(
+            Pos2::new(card_rect.max.x - pad, div_y + 32.0),
+            Align2::RIGHT_CENTER,
+            delta_str,
+            FontId::monospace(11.0),
+            delta_col,
+        );
+    }
 
+    // Optional row 3: Last modification date & human age
+    if has_mtime {
+        let age_str = format_date_age(node.modified_days, today_days);
+        let age_col = age_heatmap_color(node.modified_days, today_days, tokens.mode);
+        painter.circle_filled(
+            Pos2::new(card_rect.min.x + pad + 3.5, div_y + 49.0),
+            3.2,
+            age_col,
+        );
+        painter.text(
+            Pos2::new(card_rect.min.x + pad + 12.0, div_y + 49.0),
+            Align2::LEFT_CENTER,
+            format!("Изменён: {age_str}"),
+            FontId::proportional(11.0),
+            tokens.text_secondary,
+        );
+    }
+
+    let foot_y = div_y + if has_mtime { 67.0 } else { 50.0 };
     if node.is_dir() {
         if node.is_skipped_fast() {
             painter.text(
-                Pos2::new(card_rect.min.x + pad, div_y + 50.0),
+                Pos2::new(card_rect.min.x + pad, foot_y),
                 Align2::LEFT_CENTER,
                 "Пропущено в режиме «Быстрый обзор»",
                 FontId::proportional(11.0),
@@ -781,7 +950,7 @@ pub fn paint_rich_tooltip(
             );
         } else {
             painter.text(
-                Pos2::new(card_rect.min.x + pad, div_y + 50.0),
+                Pos2::new(card_rect.min.x + pad, foot_y),
                 Align2::LEFT_CENTER,
                 format!(
                     "{} файлов • {} подпапок",
@@ -792,7 +961,7 @@ pub fn paint_rich_tooltip(
                 tokens.text_muted,
             );
             painter.text(
-                Pos2::new(card_rect.max.x - pad, div_y + 50.0),
+                Pos2::new(card_rect.max.x - pad, foot_y),
                 Align2::RIGHT_CENTER,
                 "Клик — открыть",
                 FontId::proportional(10.5),
@@ -801,7 +970,7 @@ pub fn paint_rich_tooltip(
         }
     } else {
         painter.text(
-            Pos2::new(card_rect.min.x + pad, div_y + 49.0),
+            Pos2::new(card_rect.min.x + pad, foot_y - 1.0),
             Align2::LEFT_CENTER,
             "Двойной клик — показать в Проводнике • ПКМ — меню",
             FontId::proportional(10.0),
@@ -845,6 +1014,9 @@ pub fn show_custom_context_menu(
         }
         if node.is_dir() {
             btns += 1;
+            if !is_live_scanning {
+                btns += 1; // Targeted single-folder rescan
+            }
         }
         let show_del = !is_live_scanning && !node.is_system_meta() && nid != 0;
         if show_del {
@@ -867,7 +1039,7 @@ pub fn show_custom_context_menu(
     x = x.clamp(screen.min.x, (screen.max.x - MENU_W).max(screen.min.x));
     y = y.clamp(screen.min.y, (screen.max.y - exact_h).max(screen.min.y));
 
-    let area_resp = egui::Area::new(egui::Id::new(("diskpulse_ctx_menu", menu.open_seq)))
+    let area_resp = egui::Area::new(egui::Id::new(("diskpulse_ctx_menu", menu.open_seq & 1)))
         .kind(egui::UiKind::Menu)
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::new(x, y))
@@ -953,6 +1125,26 @@ pub fn show_custom_context_menu(
                                     origin_rect: None,
                                 });
                                 close = true;
+                            }
+                            if node.is_dir() && !is_live_scanning {
+                                let (lbl, ic_col, tx_col) = if node.is_skipped_fast() {
+                                    ("Досканировать папку", tokens.accent, tokens.accent)
+                                } else {
+                                    ("Пересканировать папку", tokens.text_secondary, tokens.text_primary)
+                                };
+                                if menu_row_button(
+                                    ui,
+                                    inner_w,
+                                    ROW_H,
+                                    VectorIcon::Refresh,
+                                    lbl,
+                                    ic_col,
+                                    tx_col,
+                                    tokens,
+                                ) {
+                                    actions.push(CanvasAction::RescanFolder(nid));
+                                    close = true;
+                                }
                             }
                             if menu_row_button(
                                 ui,
@@ -1297,6 +1489,7 @@ fn paint_collapsed_tooltip(
         Stroke::new(1.0_f32, tokens.border_strong),
         StrokeKind::Inside,
     );
+    let painter = painter.with_clip_rect(card_rect.shrink(2.0));
 
     let pad = 11.0;
     painter.circle_filled(
@@ -1536,7 +1729,7 @@ fn paint_virtual_tooltip(
     let bytes = if is_free { free_b } else { unaccounted_b };
     let pct = (bytes as f64 / vol_total as f64) * 100.0;
 
-    let card_w = 340.0f32.min(bounds.width() - 24.0);
+    let card_w = 380.0f32.min(bounds.width() - 24.0);
     let card_h = if is_free { 92.0 } else { 114.0 };
     let mut x = pointer.x + 16.0;
     let mut y = pointer.y + 18.0;
@@ -1564,6 +1757,7 @@ fn paint_virtual_tooltip(
         Stroke::new(1.0_f32, tokens.border_strong),
         StrokeKind::Inside,
     );
+    let painter = painter.with_clip_rect(card_rect.shrink(2.0));
 
     let pad = 11.0;
     let dot_col = if is_free { tokens.success } else { tokens.warning };
@@ -1700,7 +1894,7 @@ mod tests {
                 assert!(!closed, "menu should stay open on frame of creation (case {seq})");
             });
 
-            let area_id = egui::Id::new(("diskpulse_ctx_menu", seq));
+            let area_id = egui::Id::new(("diskpulse_ctx_menu", seq & 1));
             let rect = ctx
                 .memory(|m| m.area_rect(area_id))
                 .expect("context menu area rect must exist");

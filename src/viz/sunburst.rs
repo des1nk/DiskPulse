@@ -3,8 +3,10 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 use eframe::egui::Pos2;
 
 use crate::model::{
-    is_virtual_node, DiskTree, SizeMetric, VIRTUAL_FREE, VIRTUAL_UNACCOUNTED,
+    is_virtual_node, DiskTree, SizeMetric, NONE, VIRTUAL_COLLAPSED, VIRTUAL_FREE,
+    VIRTUAL_UNACCOUNTED,
 };
+use super::treemap::CollapsedGroup;
 
 /// A single radial wedge in the concentric Sunburst chart.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +19,7 @@ pub struct SunburstArc {
     pub r_outer: f32,
     pub is_dir: bool,
     pub color_seed: u32,
+    pub collapsed_idx: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,12 +36,31 @@ struct SunburstKey {
 pub struct SunburstCache {
     key: Option<SunburstKey>,
     pub arcs: Vec<SunburstArc>,
+    pub collapsed_groups: Vec<CollapsedGroup>,
     pub hub_radius: f32,
 }
 
 impl SunburstCache {
     pub fn invalidate(&mut self) {
         self.key = None;
+    }
+
+    /// Clear cached arcs and release heap memory when unloading or starting a fresh scan.
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.arcs.clear();
+        self.arcs.shrink_to_fit();
+        self.collapsed_groups.clear();
+        self.collapsed_groups.shrink_to_fit();
+    }
+
+    #[inline]
+    pub fn collapsed_info(&self, arc: &SunburstArc) -> Option<&CollapsedGroup> {
+        if arc.node_id == VIRTUAL_COLLAPSED && arc.collapsed_idx != NONE {
+            self.collapsed_groups.get(arc.collapsed_idx as usize)
+        } else {
+            None
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -64,6 +86,7 @@ impl SunburstCache {
         }
 
         self.arcs.clear();
+        self.collapsed_groups.clear();
         const MAX_RINGS: usize = 4;
         self.hub_radius = (max_radius * 0.25).clamp(44.0, 110.0);
         let ring_thickness = ((max_radius - self.hub_radius) / MAX_RINGS as f32).max(16.0);
@@ -169,12 +192,22 @@ impl SunburstCache {
 
         let mut cursor = start_angle;
         let min_angle = if depth == 0 { 0.014 } else { 0.020 };
+        let mut hidden_count: u32 = 0;
+        let mut hidden_bytes: u64 = 0;
+        let mut first_hidden: u32 = NONE;
 
         for (child_id, sz) in items {
             let frac = (sz / total_size) as f32;
             let arc_span = span * frac;
             if arc_span < min_angle {
-                break;
+                if !is_virtual_node(child_id) {
+                    if first_hidden == NONE {
+                        first_hidden = child_id;
+                    }
+                    hidden_count = hidden_count.saturating_add(1);
+                    hidden_bytes = hidden_bytes.saturating_add(sz as u64);
+                }
+                continue;
             }
 
             let a0 = cursor;
@@ -191,6 +224,7 @@ impl SunburstCache {
                     r_outer,
                     is_dir: false,
                     color_seed: child_id,
+                    collapsed_idx: NONE,
                 });
                 continue;
             }
@@ -209,6 +243,7 @@ impl SunburstCache {
                 r_outer,
                 is_dir,
                 color_seed: seed,
+                collapsed_idx: NONE,
             });
 
             if is_dir && depth + 1 < max_rings {
@@ -226,6 +261,33 @@ impl SunburstCache {
                     seed,
                     stable_ids,
                 );
+            }
+        }
+
+        // Collapse remaining tiny tail slices into one sleek wedge so the ring stays 100% proportional & seamless!
+        if hidden_count >= 1 && hidden_bytes > 0 {
+            let rem_span = ((hidden_bytes as f64 / total_size) as f32) * span;
+            if rem_span >= min_angle && cursor + min_angle <= end_angle + 0.001 {
+                let a0 = cursor;
+                let a1 = (cursor + rem_span).min(end_angle);
+                let grp_idx = self.collapsed_groups.len() as u32;
+                self.collapsed_groups.push(CollapsedGroup {
+                    parent_id,
+                    hidden_count,
+                    total_bytes: hidden_bytes,
+                    first_hidden_node: first_hidden,
+                });
+                self.arcs.push(SunburstArc {
+                    node_id: VIRTUAL_COLLAPSED,
+                    depth,
+                    angle_start: a0,
+                    angle_end: a1,
+                    r_inner,
+                    r_outer,
+                    is_dir: false,
+                    color_seed: top_seed,
+                    collapsed_idx: grp_idx,
+                });
             }
         }
     }

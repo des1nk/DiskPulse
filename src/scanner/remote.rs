@@ -344,36 +344,45 @@ pub fn enumerate_remote_shares(
     };
 
     if status != NERR_Success && status != ERROR_MORE_DATA {
+        if !buf_ptr.is_null() {
+            unsafe {
+                NetApiBufferFree(buf_ptr.cast());
+            }
+        }
         return Err(format_win32_error(status, &format!(r"\\{clean_host}")));
     }
 
     let mut result = Vec::new();
-    if !buf_ptr.is_null() && entries_read > 0 {
-        unsafe {
-            let slice = std::slice::from_raw_parts(
-                buf_ptr as *const ShareInfo1,
-                entries_read as usize,
-            );
-            for item in slice {
-                let base_type = item.shi1_type & STYPE_MASK;
-                if base_type != STYPE_DISKTREE {
-                    continue;
+    if !buf_ptr.is_null() {
+        if entries_read > 0 {
+            unsafe {
+                let slice = std::slice::from_raw_parts(
+                    buf_ptr as *const ShareInfo1,
+                    entries_read as usize,
+                );
+                for item in slice {
+                    let base_type = item.shi1_type & STYPE_MASK;
+                    if base_type != STYPE_DISKTREE {
+                        continue;
+                    }
+                    let name = wide_ptr_to_string(item.shi1_netname);
+                    if name.eq_ignore_ascii_case("IPC$") || name.eq_ignore_ascii_case("PRINT$") {
+                        continue;
+                    }
+                    let remark = wide_ptr_to_string(item.shi1_remark);
+                    let is_admin_drive = (item.shi1_type & STYPE_SPECIAL) != 0
+                        && name.len() == 2
+                        && name.ends_with('$')
+                        && name.as_bytes()[0].is_ascii_alphabetic();
+                    result.push(RemoteShareInfo {
+                        name,
+                        remark,
+                        is_admin_drive,
+                    });
                 }
-                let name = wide_ptr_to_string(item.shi1_netname);
-                if name.eq_ignore_ascii_case("IPC$") || name.eq_ignore_ascii_case("PRINT$") {
-                    continue;
-                }
-                let remark = wide_ptr_to_string(item.shi1_remark);
-                let is_admin_drive = (item.shi1_type & STYPE_SPECIAL) != 0
-                    && name.len() == 2
-                    && name.ends_with('$')
-                    && name.as_bytes()[0].is_ascii_alphabetic();
-                result.push(RemoteShareInfo {
-                    name,
-                    remark,
-                    is_admin_drive,
-                });
             }
+        }
+        unsafe {
             NetApiBufferFree(buf_ptr.cast());
         }
     }
@@ -409,24 +418,33 @@ pub fn discover_domain_computers() -> Result<Vec<String>, String> {
     };
 
     if status != NERR_Success && status != ERROR_MORE_DATA {
+        if !buf_ptr.is_null() {
+            unsafe {
+                NetApiBufferFree(buf_ptr.cast());
+            }
+        }
         return Err(format!(
             "Служба обзора домена недоступна (код {status}). Введите имя ПК или IP вручную."
         ));
     }
 
     let mut hosts = Vec::new();
-    if !buf_ptr.is_null() && entries_read > 0 {
-        unsafe {
-            let slice = std::slice::from_raw_parts(
-                buf_ptr as *const SERVER_INFO_100,
-                entries_read as usize,
-            );
-            for entry in slice {
-                let name = wide_ptr_to_string(entry.sv100_name);
-                if !name.is_empty() {
-                    hosts.push(name);
+    if !buf_ptr.is_null() {
+        if entries_read > 0 {
+            unsafe {
+                let slice = std::slice::from_raw_parts(
+                    buf_ptr as *const SERVER_INFO_100,
+                    entries_read as usize,
+                );
+                for entry in slice {
+                    let name = wide_ptr_to_string(entry.sv100_name);
+                    if !name.is_empty() {
+                        hosts.push(name);
+                    }
                 }
             }
+        }
+        unsafe {
             NetApiBufferFree(buf_ptr.cast());
         }
     }

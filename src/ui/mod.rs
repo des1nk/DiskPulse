@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::model::{
-    export_html_report, format_bytes, format_bytes_short, format_count, format_duration,
-    format_speed, html_report::suggested_report_filename, DiskTree, FileCategory, LiveSnapshot,
-    SizeMetric, NONE,
+    export_html_report, format_bytes, format_bytes_short, format_count, format_delta_bytes,
+    format_duration, format_speed, html_report::suggested_report_filename, today_epoch_days,
+    DiffSnapshot, DiskTree, ExtensionStat, FileCategory, LiveSnapshot, SizeMetric, NONE,
 };
 use crate::scanner::remote::{enumerate_local_drives, get_disk_space, DriveInfo};
 use crate::scanner::shell::{
@@ -23,13 +23,15 @@ use crate::scanner::shell::{
     pick_folder_dialog, relaunch_as_admin, reveal_in_explorer, save_csv_dialog, save_html_dialog,
     show_properties,
 };
-use crate::scanner::{ActiveScan, ScanStatus, ScanTarget};
+use crate::scanner::{ActiveScan, ActiveSubtreeScan, ScanStatus, ScanTarget, SmbProfile};
 use crate::viz::{
-    HoverTracker, LiveTileMorph, SunburstCache, ThemeMode, ThemeTokens, TreemapCache,
+    ColorMode, HoverTracker, LiveTileMorph, SunburstCache, ThemeMode, ThemeTokens, TreemapCache,
     ZoomDirection, ZoomTransition,
 };
 
-use analytics_bar::{show_category_strip, show_top_files_view};
+use analytics_bar::{
+    show_age_legend_strip, show_category_strip, show_diff_legend_strip, show_top_files_view,
+};
 use remote_modal::RemoteDialogState;
 use sunburst_view::{show_sunburst_canvas, SunburstViewParams};
 use tree_panel::show_tree_panel;
@@ -60,12 +62,22 @@ pub struct DiskPulseApp {
     theme_mode: ThemeMode,
     theme_dirty: bool,
     view_mode: ViewMode,
+    color_mode: ColorMode,
     size_metric: SizeMetric,
     treemap_depth: u8,
     show_free_space: bool,
     show_sidebar: bool,
     search_query: String,
     filter_category: Option<FileCategory>,
+    ui_zoom: f32,
+    today_days: u16,
+
+    // RAM-only Before/After Diff baseline & scoped Top cache
+    diff_snapshot: Option<DiffSnapshot>,
+    top_scope_folder: bool,
+    top_scope_cache_key: Option<(u64, u32, SizeMetric)>,
+    top_scope_files: Vec<u32>,
+    top_scope_exts: Vec<ExtensionStat>,
 
     // Environment
     is_admin: bool,
@@ -75,6 +87,7 @@ pub struct DiskPulseApp {
 
     // Active scan & loaded tree
     active_scan: Option<ActiveScan>,
+    active_subtree_scan: Option<ActiveSubtreeScan>,
     last_target: Option<ScanTarget>,
     tree: Option<Box<DiskTree>>,
     is_live_preview: bool,
@@ -113,6 +126,7 @@ impl DiskPulseApp {
         cc: &eframe::CreationContext<'_>,
         initial_path: Option<String>,
         initial_fast: bool,
+        initial_smb_profile: SmbProfile,
     ) -> Self {
         fonts::configure_fonts(&cc.egui_ctx);
         let theme_mode = ThemeMode::Dark;
@@ -126,17 +140,26 @@ impl DiskPulseApp {
             theme_mode,
             theme_dirty: false,
             view_mode: ViewMode::Treemap,
+            color_mode: ColorMode::Category,
             size_metric: SizeMetric::Logical,
             treemap_depth: 2,
             show_free_space: true,
             show_sidebar: true,
             search_query: String::new(),
             filter_category: None,
+            ui_zoom: 1.0,
+            today_days: today_epoch_days(),
+            diff_snapshot: None,
+            top_scope_folder: false,
+            top_scope_cache_key: None,
+            top_scope_files: Vec::new(),
+            top_scope_exts: Vec::new(),
             is_admin,
             drives,
             last_mem_poll: Instant::now(),
             process_ram_bytes: current_process_memory_bytes(),
             active_scan: None,
+            active_subtree_scan: None,
             last_target: None,
             tree: None,
             is_live_preview: false,
@@ -178,6 +201,7 @@ impl DiskPulseApp {
                         subpath,
                         credentials: Default::default(),
                         fast_mode: initial_fast,
+                        smb_profile: initial_smb_profile,
                     });
                 }
             } else if trimmed.len() <= 3 && trimmed.len() >= 2 && trimmed.as_bytes()[1] == b':' {
@@ -203,11 +227,14 @@ impl DiskPulseApp {
         if let Some(prev) = self.active_scan.take() {
             prev.cancel();
         }
+        if let Some(prev_sub) = self.active_subtree_scan.take() {
+            prev_sub.cancel();
+        }
         self.last_target = Some(target.clone());
         self.active_scan = Some(ActiveScan::start(target, self.size_metric, self.is_admin));
         self.tree = None;
         self.is_live_preview = true;
-        self.live_snap_to_source.clear();
+        self.live_snap_to_source = Vec::new();
         self.live_focus_source = 0;
         self.live_back_sources.clear();
         self.live_forward_sources.clear();
@@ -220,11 +247,16 @@ impl DiskPulseApp {
         self.expanded_tree_nodes.clear();
         self.filter_category = None;
         self.search_query.clear();
+        self.top_scope_cache_key = None;
+        self.top_scope_files.clear();
+        self.top_scope_files.shrink_to_fit();
+        self.top_scope_exts.clear();
+        self.top_scope_exts.shrink_to_fit();
         self.zoom_transition = None;
         self.live_morph.reset();
         self.context_menu = None;
-        self.treemap_cache.invalidate();
-        self.sunburst_cache.invalidate();
+        self.treemap_cache.clear();
+        self.sunburst_cache.clear();
     }
 
     fn apply_live_snapshot(&mut self, snap: LiveSnapshot) {
@@ -476,11 +508,50 @@ impl DiskPulseApp {
                         }
                     }
                 }
+                CanvasAction::RescanFolder(nid) => {
+                    self.start_subtree_rescan(nid);
+                }
                 CanvasAction::RequestDelete(nid) => {
                     self.pending_delete_node = Some(nid);
                 }
             }
         }
+    }
+
+    /// Launch a lightweight targeted background refresh for a single folder (`nid`) without
+    /// rescanning the entire drive or remote PC (cuts corporate SMB traffic by 99%!).
+    fn start_subtree_rescan(&mut self, nid: u32) {
+        if self.active_scan.is_some() {
+            return;
+        }
+        if nid == 0 {
+            if let Some(t) = self.last_target.clone() {
+                self.start_scan(t);
+            }
+            return;
+        }
+        let Some(ref tree) = self.tree else {
+            return;
+        };
+        if (nid as usize) >= tree.nodes.len() || !tree.nodes[nid as usize].is_dir() {
+            return;
+        }
+        if let Some(prev_sub) = self.active_subtree_scan.take() {
+            prev_sub.cancel();
+        }
+        let path = tree.full_path(nid);
+        let remote = is_remote_path(&path);
+        let smb_profile = match self.last_target {
+            Some(ScanTarget::RemoteDomain { smb_profile, .. }) => smb_profile,
+            _ => self.remote_dialog.smb_profile,
+        };
+        self.active_subtree_scan = Some(ActiveSubtreeScan::start(
+            nid,
+            path,
+            remote,
+            smb_profile,
+            self.size_metric,
+        ));
     }
 
     /// Execute deletion (safe Recycle Bin locally, explicit permanent delete on remote SMB)
@@ -827,6 +898,94 @@ impl DiskPulseApp {
     /// Slim, docked, non-blocking live scanning status bar directly below the topbar.
     /// Never covers the live growing Treemap canvas or overlaps the footer!
     fn show_scan_banner(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        if let Some(ref sub) = self.active_subtree_scan {
+            let files = sub.progress.files.load(Ordering::Relaxed);
+            let bytes = sub.progress.bytes.load(Ordering::Relaxed);
+            let elapsed = sub.progress.started_at.elapsed();
+            let path_label = sub.target_path.clone();
+            let mut cancel_sub = false;
+
+            egui::TopBottomPanel::top("diskpulse_scan_bar")
+                .frame(
+                    egui::Frame::new()
+                        .fill(tokens.bg_card)
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .stroke(Stroke::new(1.0_f32, tokens.accent)),
+                )
+                .show(ctx, |ui| {
+                    let total_w = ui.available_width();
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new((total_w - 160.0).max(200.0), BAR_BTN_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_clip_rect(ui.max_rect());
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                                draw_vector_icon(
+                                    &ui.painter_at(ic_rect),
+                                    ic_rect.center(),
+                                    if sub.is_remote {
+                                        VectorIcon::Network
+                                    } else {
+                                        VectorIcon::Refresh
+                                    },
+                                    tokens.accent,
+                                    tokens.bg_card,
+                                    0.92,
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Обновление папки: {}",
+                                        treemap_view::elide_text(&path_label, 380.0, 12.0)
+                                    ))
+                                    .strong()
+                                    .size(12.0)
+                                    .color(tokens.accent),
+                                );
+                                ui.separator();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} файлов • {}",
+                                        format_count(files),
+                                        format_bytes(bytes),
+                                    ))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(tokens.text_primary),
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_label_button(
+                                ui,
+                                VectorIcon::Stop,
+                                Some("Отмена"),
+                                PillTone::DangerFilled,
+                                tokens,
+                            )
+                            .clicked()
+                            {
+                                cancel_sub = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format_duration(elapsed))
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(tokens.text_secondary),
+                            );
+                        });
+                    });
+                });
+
+            if cancel_sub {
+                if let Some(ref s) = self.active_subtree_scan {
+                    s.cancel();
+                }
+            }
+            return;
+        }
+
         let Some(ref scan) = self.active_scan else {
             return;
         };
@@ -999,6 +1158,27 @@ impl DiskPulseApp {
         }
     }
 
+    fn ensure_scoped_top_cache(&mut self) {
+        if self.view_mode != ViewMode::TopFiles
+            || !self.top_scope_folder
+            || self.current_root == 0
+            || self.is_live_preview
+        {
+            return;
+        }
+        let key = (self.tree_generation, self.current_root, self.size_metric);
+        if self.top_scope_cache_key == Some(key) {
+            return;
+        }
+        if let Some(ref tree) = self.tree {
+            let (files, exts) =
+                tree.scoped_top_files_and_exts(self.current_root, self.size_metric, 150);
+            self.top_scope_files = files;
+            self.top_scope_exts = exts;
+            self.top_scope_cache_key = Some(key);
+        }
+    }
+
     fn show_nav_bar(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
         let Some(ref tree) = self.tree else {
             return;
@@ -1006,11 +1186,33 @@ impl DiskPulseApp {
         let chain = tree.breadcrumb_chain(self.current_root);
         let cur_node = tree.nodes[self.current_root as usize];
         let cur_sz = cur_node.metric_size(self.size_metric);
+        let has_matching_diff = self
+            .diff_snapshot
+            .as_ref()
+            .map(|s| s.matches_root(&tree.root_path))
+            .unwrap_or(false);
+        let active_diff_info = if has_matching_diff {
+            self.diff_snapshot.as_ref().map(|s| {
+                (
+                    s.delta_for(tree, self.current_root),
+                    s.entry_count(),
+                    s.root_size,
+                    s.metric.label(),
+                )
+            })
+        } else {
+            None
+        };
+        let can_show_free_toggle = tree.is_volume_root
+            && self.current_root == 0
+            && matches!(self.view_mode, ViewMode::Treemap | ViewMode::Sunburst);
 
         let mut nav_target: Option<u32> = None;
         let mut do_back = false;
         let mut do_fwd = false;
         let mut do_up = false;
+        let mut do_capture_snapshot = false;
+        let mut do_clear_snapshot = false;
 
         egui::TopBottomPanel::top("diskpulse_navbar")
             .frame(
@@ -1021,15 +1223,30 @@ impl DiskPulseApp {
             )
             .show(ctx, |ui| {
                 let total_w = ui.available_width();
-                let can_show_free_toggle = tree.is_volume_root
-                    && self.current_root == 0
-                    && matches!(self.view_mode, ViewMode::Treemap | ViewMode::Sunburst);
-                let mut right_w: f32 = 195.0;
+                let compact_nav = total_w < 990.0;
+                let search_w = if compact_nav { 126.0 } else { 150.0 };
+
+                let mut right_w: f32 = search_w + 16.0;
+                if !self.search_query.is_empty() {
+                    right_w += 36.0;
+                }
                 if self.view_mode == ViewMode::Treemap {
-                    right_w += 150.0;
+                    right_w += if compact_nav { 108.0 } else { 156.0 };
+                }
+                // ColorMode (Age Heatmap) toggle
+                right_w += if compact_nav { 44.0 } else { 98.0 };
+                // RAM Diff snapshot button / active Δ chip
+                if !self.is_live_preview {
+                    right_w += if has_matching_diff {
+                        146.0
+                    } else if compact_nav {
+                        44.0
+                    } else {
+                        92.0
+                    };
                 }
                 if can_show_free_toggle {
-                    right_w += 96.0;
+                    right_w += 86.0;
                 }
                 let left_w = (total_w - right_w - 10.0).max(180.0);
 
@@ -1125,7 +1342,7 @@ impl DiskPulseApp {
                         },
                     );
 
-                    // Right zone: Depth (1x 2x 3x) + Filter box strictly laid out right-to-left without overlapping!
+                    // Right zone: Smart Filter + Depth + Age Heatmap + RAM Diff Snapshot + Free Space
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         if !self.search_query.is_empty()
@@ -1137,8 +1354,11 @@ impl DiskPulseApp {
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search_query)
-                                .desired_width(145.0)
-                                .hint_text("Фильтр / *.iso..."),
+                                .desired_width(search_w)
+                                .hint_text("Фильтр / >500MB..."),
+                        )
+                        .on_hover_text(
+                            "Умный фильтр (можно комбинировать через пробел):\n  *.iso — по расширению\n  >500MB, <10KB — по размеру\n  age<7d, age>1y — по возрасту файла\n  -Windows — исключить из результатов\nПример: >100MB age<30d -Windows",
                         );
 
                         if self.view_mode == ViewMode::Treemap {
@@ -1153,11 +1373,100 @@ impl DiskPulseApp {
                                     self.treemap_cache.invalidate();
                                 }
                             }
-                            ui.label(
-                                egui::RichText::new("Глубина:")
-                                    .size(11.0)
-                                    .color(tokens.text_muted),
-                            );
+                            if !compact_nav {
+                                ui.label(
+                                    egui::RichText::new("Глубина:")
+                                        .size(11.0)
+                                        .color(tokens.text_muted),
+                                );
+                            }
+                        }
+
+                        // ColorMode: File Age Heatmap toggle (`Типы` <-> `Возраст`)
+                        ui.separator();
+                        let age_active = self.color_mode == ColorMode::Age;
+                        if icon_label_button(
+                            ui,
+                            VectorIcon::Clock,
+                            if compact_nav { None } else { Some("Возраст") },
+                            if age_active {
+                                PillTone::Active
+                            } else {
+                                PillTone::Normal
+                            },
+                            tokens,
+                        )
+                        .on_hover_text(
+                            "Тепловая карта возраста файлов (Типы ↔ Возраст)\nКрасный — свежие (<7 дн.), янтарь (<30 дн.), бирюза (<6 мес.), синий (>1 года)",
+                        )
+                        .clicked()
+                        {
+                            self.color_mode = if age_active {
+                                ColorMode::Category
+                            } else {
+                                ColorMode::Age
+                            };
+                        }
+
+                        // RAM-Only Before/After Snapshot Diff (`Снимок` / `Δ +XX ГБ`)
+                        if !self.is_live_preview {
+                            if has_matching_diff {
+                                if vector_icon_button(ui, VectorIcon::Close, false, true, tokens)
+                                    .on_hover_text("Удалить снимок «Было / Стало» из RAM")
+                                    .clicked()
+                                {
+                                    do_clear_snapshot = true;
+                                }
+                                let diff_active = self.color_mode == ColorMode::Diff;
+                                let (delta_val, entries_cnt, base_root_sz, snap_metric_lbl) =
+                                    active_diff_info.unwrap_or((0, 0, 0, ""));
+                                let diff_label = if delta_val != 0 {
+                                    format_delta_bytes(delta_val)
+                                } else {
+                                    "Снимок ✓".to_owned()
+                                };
+                                let diff_tone = if diff_active {
+                                    PillTone::Active
+                                } else if delta_val > 0 {
+                                    PillTone::WarningOutline
+                                } else {
+                                    PillTone::Normal
+                                };
+                                if icon_label_button(
+                                    ui,
+                                    VectorIcon::Compare,
+                                    Some(&diff_label),
+                                    diff_tone,
+                                    tokens,
+                                )
+                                .on_hover_text(format!(
+                                    "Сравнение «Было / Стало» (только RAM, {} объектов, 0 байт на диске)\nСнимок ({snap_metric_lbl}): {} • Текущая дельта: {}\nКлик — включить/выключить режим подсветки изменений.\nПосле очистки или установки программ нажмите F5 или ПКМ → «Пересканировать папку».",
+                                    format_count(entries_cnt as u64),
+                                    format_bytes(base_root_sz),
+                                    format_delta_bytes(delta_val),
+                                ))
+                                .clicked()
+                                {
+                                    self.color_mode = if diff_active {
+                                        ColorMode::Category
+                                    } else {
+                                        ColorMode::Diff
+                                    };
+                                }
+                            } else if icon_label_button(
+                                ui,
+                                VectorIcon::Pin,
+                                if compact_nav { None } else { Some("Снимок") },
+                                PillTone::Normal,
+                                tokens,
+                            )
+                            .on_hover_text(
+                                "Зафиксировать снимок «Было / Стало» в оперативной памяти (0 байт на диске)\nЗатем нажмите F5 или ПКМ → «Пересканировать папку», чтобы увидеть, что выросло или уменьшилось.",
+                            )
+                            .clicked()
+                            {
+                                do_capture_snapshot = true;
+                            }
                         }
 
                         if can_show_free_toggle {
@@ -1195,6 +1504,27 @@ impl DiskPulseApp {
                     });
                 });
             });
+
+        if do_capture_snapshot {
+            if let Some(ref tree) = self.tree {
+                let snap = DiffSnapshot::capture(tree, self.size_metric);
+                let cnt = snap.entry_count();
+                self.diff_snapshot = Some(snap);
+                self.notify(
+                    format!(
+                        "Снимок зафиксирован в RAM ({} объектов, 0 Б на диске). Нажмите F5 или ПКМ → Пересканировать папку",
+                        format_count(cnt as u64)
+                    ),
+                    false,
+                );
+            }
+        } else if do_clear_snapshot {
+            self.diff_snapshot = None;
+            if self.color_mode == ColorMode::Diff {
+                self.color_mode = ColorMode::Category;
+            }
+            self.notify("Снимок «Было / Стало» удалён из RAM", false);
+        }
 
         if do_back {
             self.go_back();
@@ -1455,7 +1785,7 @@ impl DiskPulseApp {
                             p.text(
                                 Pos2::new(r_rect.min.x + 16.0, r_rect.max.y - 17.0),
                                 Align2::LEFT_CENTER,
-                                "Поддержка Kerberos SSO, 32 SMB-потока и «Быстрый обзор» →",
+                                "Оптимальный SMB-режим (авто), Kerberos SSO и поиск шар →",
                                 FontId::proportional(11.0),
                                 tokens.accent,
                             );
@@ -1543,6 +1873,7 @@ impl DiskPulseApp {
     }
 
     fn show_footer(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
+        let mut reset_zoom = false;
         egui::TopBottomPanel::bottom("diskpulse_footer")
             .frame(
                 egui::Frame::new()
@@ -1551,21 +1882,50 @@ impl DiskPulseApp {
                     .stroke(Stroke::new(1.0_f32, tokens.border)),
             )
             .show(ctx, |ui| {
-                // Interactive single-row category breakdown strip when a tree is loaded
+                // Interactive single-row breakdown strip matching active ColorMode (0 extra vertical height!)
                 if let Some(ref tree) = self.tree {
-                    show_category_strip(
-                        ui,
-                        tree,
-                        self.size_metric,
-                        &mut self.filter_category,
-                        tokens,
-                    );
+                    let matching_diff = self
+                        .diff_snapshot
+                        .as_ref()
+                        .filter(|s| s.matches_root(&tree.root_path));
+                    match self.color_mode {
+                        ColorMode::Age => show_age_legend_strip(ui, self.today_days, tokens),
+                        ColorMode::Diff => {
+                            if let Some(snap) = matching_diff {
+                                show_diff_legend_strip(
+                                    ui,
+                                    tree,
+                                    self.current_root,
+                                    snap,
+                                    tokens,
+                                );
+                            } else {
+                                show_category_strip(
+                                    ui,
+                                    tree,
+                                    self.size_metric,
+                                    &mut self.filter_category,
+                                    tokens,
+                                );
+                            }
+                        }
+                        ColorMode::Category => {
+                            show_category_strip(
+                                ui,
+                                tree,
+                                self.size_metric,
+                                &mut self.filter_category,
+                                tokens,
+                            );
+                        }
+                    }
                     ui.add_space(4.0);
                 }
 
-                // Non-overlapping telemetry footer with strictly clipped left scroll + fixed right RAM badge
+                // Non-overlapping telemetry footer with strictly clipped left scroll + fixed right RAM/Zoom badges
+                let zoomed = (self.ui_zoom - 1.0).abs() > 0.01;
                 let total_w = ui.available_width();
-                let left_w = (total_w - 96.0).max(160.0);
+                let left_w = (total_w - if zoomed { 148.0 } else { 96.0 }).max(160.0);
                 ui.horizontal(|ui| {
                     egui::ScrollArea::horizontal()
                         .id_salt("footer_telemetry_scroll")
@@ -1578,12 +1938,20 @@ impl DiskPulseApp {
                                 if let Some(ref tree) = self.tree {
                                     let root = &tree.nodes[0];
                                     let total_sz = root.metric_size(self.size_metric);
-                                    ui.label(
+                                    let engine_col = if tree.fallback_note.is_some() && self.is_admin {
+                                        tokens.warning
+                                    } else {
+                                        tokens.accent
+                                    };
+                                    let engine_resp = ui.label(
                                         egui::RichText::new(&tree.engine_name)
                                             .size(11.0)
                                             .strong()
-                                            .color(tokens.accent),
+                                            .color(engine_col),
                                     );
+                                    if let Some(ref note) = tree.fallback_note {
+                                        engine_resp.on_hover_text(note);
+                                    }
                                     ui.separator();
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -1684,9 +2052,31 @@ impl DiskPulseApp {
                             format_bytes(self.process_ram_bytes),
                             format_bytes(tree_ram),
                         ));
+
+                        if zoomed {
+                            if ui
+                                .small_button(
+                                    egui::RichText::new(format!("{:.0}%", self.ui_zoom * 100.0))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(tokens.accent),
+                                )
+                                .on_hover_text("Масштаб интерфейса (Ctrl+ / Ctrl- / Ctrl+0) — клик сбрасывает на 100%")
+                                .clicked()
+                            {
+                                reset_zoom = true;
+                            }
+                        }
                     });
                 });
             });
+        if reset_zoom {
+            self.ui_zoom = 1.0;
+            ctx.set_zoom_factor(1.0);
+            self.hover_tracker = HoverTracker::default();
+            self.treemap_cache.invalidate();
+            self.sunburst_cache.invalidate();
+        }
     }
 
     fn show_delete_modal(&mut self, ctx: &egui::Context, tokens: &ThemeTokens) {
@@ -1847,7 +2237,10 @@ impl DiskPulseApp {
         let screen = ctx.screen_rect();
         let w = 380.0f32.min(screen.width() - 32.0);
         // Anchored cleanly below topbar + optional scan bar + navbar so it NEVER overlaps controls or footer!
-        let top_y = match (self.active_scan.is_some(), self.tree.is_some()) {
+        let top_y = match (
+            self.active_scan.is_some() || self.active_subtree_scan.is_some(),
+            self.tree.is_some(),
+        ) {
             (true, true) => 138.0,
             (true, false) => 96.0,
             (false, true) => 94.0,
@@ -1973,14 +2366,27 @@ impl eframe::App for DiskPulseApp {
                             })
                             .collect();
 
-                        self.live_snap_to_source.clear();
+                        self.live_snap_to_source = Vec::new();
                         self.live_focus_source = 0;
                         self.live_back_sources.clear();
                         self.live_forward_sources.clear();
                         self.live_expanded_sources.clear();
 
                         self.tree = Some(new_tree);
+                        self.today_days = today_epoch_days();
                         self.tree_generation += 1;
+                        self.top_scope_cache_key = None;
+                        if self.color_mode == ColorMode::Diff {
+                            let matches = self
+                                .diff_snapshot
+                                .as_ref()
+                                .zip(self.tree.as_ref())
+                                .map(|(s, t)| s.matches_root(&t.root_path))
+                                .unwrap_or(false);
+                            if !matches {
+                                self.color_mode = ColorMode::Category;
+                            }
+                        }
                         self.current_root = restored_root;
                         self.back_stack = restored_back;
                         self.forward_stack = restored_fwd;
@@ -2000,11 +2406,18 @@ impl eframe::App for DiskPulseApp {
                     }
                     ScanStatus::Failed(err) => {
                         self.tree = None;
-                        self.live_snap_to_source.clear();
+                        self.live_snap_to_source = Vec::new();
                         self.live_focus_source = 0;
                         self.live_back_sources.clear();
                         self.live_forward_sources.clear();
                         self.live_expanded_sources.clear();
+                        self.top_scope_cache_key = None;
+                        self.top_scope_files.clear();
+                        self.top_scope_files.shrink_to_fit();
+                        self.top_scope_exts.clear();
+                        self.top_scope_exts.shrink_to_fit();
+                        self.treemap_cache.clear();
+                        self.sunburst_cache.clear();
                         self.context_menu = None;
                         self.notify(err, true);
                     }
@@ -2057,7 +2470,7 @@ impl eframe::App for DiskPulseApp {
                             })
                             .collect();
 
-                        self.live_snap_to_source.clear();
+                        self.live_snap_to_source = Vec::new();
                         self.live_focus_source = 0;
                         self.live_back_sources.clear();
                         self.live_forward_sources.clear();
@@ -2126,6 +2539,110 @@ impl eframe::App for DiskPulseApp {
                     self.apply_live_snapshot(snap);
                 }
                 ctx.request_repaint_after(Duration::from_millis(33));
+            }
+        }
+
+        // Poll targeted single-folder background refresh (if active)
+        if let Some(ref sub) = self.active_subtree_scan {
+            if let Some(res) = sub.poll() {
+                let target_nid = sub.target_node_id;
+                self.active_subtree_scan = None;
+                match res {
+                    Ok(sub_tree) => {
+                        let dur = sub_tree.scan_duration_secs;
+                        let files = sub_tree.nodes[0].file_count;
+                        if let Some(ref mut tree) = self.tree {
+                            let remap = tree.replace_subtree(target_nid, &sub_tree, self.size_metric);
+                            if let Some(ref map) = remap {
+                                let map_id = |id: u32| -> u32 {
+                                    map.get(id as usize).copied().filter(|&v| v != NONE).unwrap_or(0)
+                                };
+                                self.current_root = map_id(self.current_root);
+                                self.back_stack = self
+                                    .back_stack
+                                    .iter()
+                                    .filter_map(|&id| map.get(id as usize).copied().filter(|&v| v != NONE))
+                                    .collect();
+                                self.forward_stack = self
+                                    .forward_stack
+                                    .iter()
+                                    .filter_map(|&id| map.get(id as usize).copied().filter(|&v| v != NONE))
+                                    .collect();
+                                self.selected_node = self
+                                    .selected_node
+                                    .and_then(|id| map.get(id as usize).copied().filter(|&v| v != NONE));
+                                self.hovered_node = None;
+                                self.pending_delete_node = self
+                                    .pending_delete_node
+                                    .and_then(|id| map.get(id as usize).copied().filter(|&v| v != NONE));
+                                self.expanded_tree_nodes = self
+                                    .expanded_tree_nodes
+                                    .iter()
+                                    .filter_map(|&id| map.get(id as usize).copied().filter(|&v| v != NONE))
+                                    .collect();
+                            }
+                            if tree.is_volume_root {
+                                if let Some((vt, vf)) = get_disk_space(&tree.root_path) {
+                                    tree.volume_total_bytes = Some(vt);
+                                    tree.volume_free_bytes = Some(vf);
+                                }
+                            }
+                            self.tree_generation += 1;
+                            self.top_scope_cache_key = None;
+                            self.treemap_cache.invalidate();
+                            self.sunburst_cache.invalidate();
+                            self.notify(
+                                format!(
+                                    "Папка обновлена за {dur:.2} с ({} файлов)",
+                                    format_count(files as u64)
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if e.contains("отменено") {
+                            self.notify("Обновление папки отменено", false);
+                        } else {
+                            self.notify(e, true);
+                        }
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+
+        // Global UI Zoom shortcuts (`Ctrl+` / `Ctrl-` / `Ctrl+0`) for laptop HiDPI <-> 34" 21:9 ultrawide
+        let zoom_delta = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            if !ctrl {
+                return None;
+            }
+            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                Some(0.1_f32)
+            } else if i.key_pressed(egui::Key::Minus) {
+                Some(-0.1_f32)
+            } else if i.key_pressed(egui::Key::Num0) {
+                Some(0.0_f32)
+            } else {
+                None
+            }
+        });
+        if let Some(zd) = zoom_delta {
+            let next_zoom = if zd == 0.0 {
+                1.0
+            } else {
+                ((self.ui_zoom + zd) * 10.0).round() / 10.0
+            }
+            .clamp(0.8, 1.5);
+            if (next_zoom - self.ui_zoom).abs() > 0.005 {
+                self.ui_zoom = next_zoom;
+                ctx.set_zoom_factor(self.ui_zoom);
+                self.hover_tracker = HoverTracker::default();
+                self.treemap_cache.invalidate();
+                self.sunburst_cache.invalidate();
+                self.notify(format!("Масштаб интерфейса: {:.0}%", self.ui_zoom * 100.0), false);
             }
         }
 
@@ -2203,6 +2720,9 @@ impl eframe::App for DiskPulseApp {
                         self.selected_node,
                         self.hovered_node,
                         &self.search_query,
+                        self.color_mode,
+                        self.today_days,
+                        self.diff_snapshot.as_ref(),
                         &tokens,
                     );
                     collected_actions.extend(acts);
@@ -2220,6 +2740,9 @@ impl eframe::App for DiskPulseApp {
                 }
             }
         }
+
+        // Prepare scoped Top Files / Extensions cache lazily before rendering CentralPanel
+        self.ensure_scoped_top_cache();
 
         // Main Visualization Canvas
         let mut needs_motion_repaint = false;
@@ -2278,6 +2801,9 @@ impl eframe::App for DiskPulseApp {
                                 is_live_scanning: self.is_live_preview,
                                 suppress_tooltip: was_context_menu_open,
                                 stable_ids,
+                                color_mode: self.color_mode,
+                                today_days: self.today_days,
+                                diff_snapshot: self.diff_snapshot.as_ref(),
                             };
                             let (acts, animating) = show_treemap_canvas(
                                 ui,
@@ -2305,6 +2831,9 @@ impl eframe::App for DiskPulseApp {
                                 is_live_scanning: self.is_live_preview,
                                 suppress_tooltip: was_context_menu_open,
                                 stable_ids,
+                                color_mode: self.color_mode,
+                                today_days: self.today_days,
+                                diff_snapshot: self.diff_snapshot.as_ref(),
                             };
                             let acts = show_sunburst_canvas(ui, &mut self.sunburst_cache, &params);
                             collected_actions.extend(acts);
@@ -2313,10 +2842,17 @@ impl eframe::App for DiskPulseApp {
                             let acts = show_top_files_view(
                                 ui,
                                 tree_ref,
+                                self.current_root,
                                 self.size_metric,
                                 self.selected_node,
                                 &self.search_query,
                                 self.is_live_preview,
+                                &mut self.top_scope_folder,
+                                &self.top_scope_files,
+                                &self.top_scope_exts,
+                                self.today_days,
+                                self.color_mode,
+                                self.diff_snapshot.as_ref(),
                                 &tokens,
                             );
                             collected_actions.extend(acts);

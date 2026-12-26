@@ -60,6 +60,15 @@ impl TreemapCache {
         self.key = None;
     }
 
+    /// Clear cached tiles and release heap memory when unloading or starting a fresh scan.
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.tiles.clear();
+        self.tiles.shrink_to_fit();
+        self.collapsed_groups.clear();
+        self.collapsed_groups.shrink_to_fit();
+    }
+
     /// Look up metadata for a collapsed noise tile.
     #[inline]
     pub fn collapsed_info(&self, tile: &TreemapTile) -> Option<&CollapsedGroup> {

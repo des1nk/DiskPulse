@@ -1,6 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -10,7 +12,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::FSCTL_GET_NTFS_VOLUME_DATA;
 
-use crate::model::{DiskTree, FileCategory, SizeMetric, FLAG_IS_DIR, FLAG_SYSTEM_META, NONE};
+use crate::model::{
+    filetime_to_days, DiskTree, FileCategory, SizeMetric, FLAG_IS_DIR, FLAG_SYSTEM_META, NONE,
+};
 use super::shell::to_wide_null;
 use super::ScanProgress;
 
@@ -42,7 +46,7 @@ struct MftExtent {
     is_sparse: bool,
 }
 
-/// Compact per-MFT-record parse state (24 bytes each -> ~24 MB for 1M MFT records).
+/// Compact per-MFT-record parse state (32 bytes each -> ~32 MB for 1M MFT records).
 #[derive(Clone, Copy)]
 struct ParsedRecord {
     size: u64,
@@ -50,6 +54,7 @@ struct ParsedRecord {
     parent_ref: u32,
     name_offset: u32,
     name_len: u16,
+    modified_days: u16,
     name_prio: u8,
     flags: u8, // bit 0: valid/in_use, bit 1: is_dir, bit 2: system_meta
 }
@@ -66,6 +71,7 @@ impl Default for ParsedRecord {
             parent_ref: NONE,
             name_offset: 0,
             name_len: 0,
+            modified_days: 0,
             name_prio: 0,
             flags: 0,
         }
@@ -79,6 +85,7 @@ struct ExtensionMerge {
     parent_ref: u32,
     name_offset: u32,
     name_len: u16,
+    modified_days: u16,
     name_prio: u8,
 }
 
@@ -176,85 +183,262 @@ pub fn scan_ntfs_mft(
         vol_data.mft_valid_data_length as u64,
     )?;
 
-    // 3. Stream-read every extent in 4 MiB cluster-aligned chunks
-    let chunk_bytes = ((4 * 1024 * 1024 / bytes_per_cluster as usize).max(1)) * bytes_per_cluster as usize;
-    let mut io_buf = vec![0u8; chunk_bytes];
+    // 3. Pipelined I/O producer + persistent multi-core worker pool (4 MiB chunks, ZERO thread
+    //    respawning per chunk!). NVMe streams linearly while 2-6 persistent CPU threads parse USA
+    //    fixups, $STANDARD_INFORMATION timestamps, $FILE_NAME (ASCII fast-path), and $DATA in
+    //    parallel, writing names directly into `tree.names` (zero second copy in Pass A!).
+    let chunk_bytes =
+        ((4 * 1024 * 1024 / bytes_per_cluster as usize).max(1)) * bytes_per_cluster as usize;
+    let parse_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 6);
+    let pool_buffers = parse_threads + 2;
+
+    let root_path = format!("{letter}:\\");
+    let mut tree = DiskTree::new(root_path, (total_records / 2).max(16_384));
+    tree.volume_total_bytes = Some(volume_total);
+    tree.volume_free_bytes = Some(volume_free);
+    tree.engine_name = "NTFS MFT Direct (Parallel)".to_owned();
+    tree.names.reserve(total_records.saturating_mul(16));
 
     let mut records: Vec<ParsedRecord> = vec![ParsedRecord::default(); total_records];
-    let mut raw_names: Vec<u8> = Vec::with_capacity(total_records.saturating_mul(18));
     let mut extensions: FxHashMap<u32, ExtensionMerge> = FxHashMap::default();
-    let mut utf16_scratch: Vec<u16> = Vec::with_capacity(260);
-    let mut utf8_scratch = String::with_capacity(512);
 
-    let mut cur_rec_idx: usize = 0;
     let mut files_found: u64 = 0;
     let mut dirs_found: u64 = 0;
     let mut bytes_found: u64 = 0;
 
-    for ext in &extents {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Сканирование отменено".to_owned());
-        }
-        let ext_bytes = ext.clusters.saturating_mul(bytes_per_cluster);
-        if ext.is_sparse {
-            cur_rec_idx += (ext_bytes / record_size as u64) as usize;
-            continue;
+    struct MftChunk {
+        start_rec: usize,
+        recs_in_chunk: usize,
+        buf: Vec<u8>,
+    }
+
+    struct ParsedChunk {
+        start_rec: usize,
+        recs: Vec<ParsedRecord>,
+        local_names: Vec<u8>,
+        local_exts: Vec<(u32, ExtensionMerge)>,
+        f_cnt: u64,
+        d_cnt: u64,
+        b_cnt: u64,
+        buf: Vec<u8>,
+    }
+
+    let io_error_slot: Mutex<Option<String>> = Mutex::new(None);
+    let raw_handle_bits = vol.0 as usize;
+
+    std::thread::scope(|scope| {
+        let (work_tx, work_rx) = std::sync::mpsc::sync_channel::<MftChunk>(pool_buffers);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<ParsedChunk>(pool_buffers);
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(pool_buffers);
+        for _ in 0..pool_buffers {
+            let _ = free_tx.send(vec![0u8; chunk_bytes]);
         }
 
-        let mut remaining = ext_bytes;
-        let mut disk_pos = ext.lcn.saturating_mul(bytes_per_cluster);
+        // Dedicated I/O Producer thread: keeps NVMe / HDD streaming linearly without pausing.
+        // Only the merger holds `free_tx`, so dropping it on cancel immediately wakes `free_rx.recv()`.
+        let extents_ref = &extents;
+        let io_err_ref = &io_error_slot;
+        scope.spawn(move || {
+            let h = raw_handle_bits as HANDLE;
+            let mut cur_rec_idx: usize = 0;
+            let mut spare_buf: Option<Vec<u8>> = None;
+            for ext in extents_ref {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let ext_bytes = ext.clusters.saturating_mul(bytes_per_cluster);
+                if ext.is_sparse {
+                    cur_rec_idx += (ext_bytes / record_size as u64) as usize;
+                    continue;
+                }
 
-        while remaining > 0 && cur_rec_idx < total_records {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Сканирование отменено".to_owned());
+                let mut remaining = ext_bytes;
+                let mut disk_pos = ext.lcn.saturating_mul(bytes_per_cluster);
+
+                while remaining > 0 && cur_rec_idx < total_records {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut buf = match spare_buf.take() {
+                        Some(b) => b,
+                        None => match free_rx.recv() {
+                            Ok(b) => b,
+                            Err(_) => return,
+                        },
+                    };
+                    let to_read = (remaining as usize).min(chunk_bytes);
+                    let aligned_read = ((to_read + bytes_per_sector as usize - 1)
+                        / bytes_per_sector as usize)
+                        * bytes_per_sector as usize;
+                    let read_len = aligned_read.min(chunk_bytes);
+
+                    match read_chunk_at(h, disk_pos, &mut buf[..read_len]) {
+                        Ok(actual) => {
+                            if actual < record_size {
+                                spare_buf = Some(buf);
+                                break;
+                            }
+                            let usable = actual.min(to_read);
+                            let recs_in_chunk =
+                                (usable / record_size).min(total_records - cur_rec_idx);
+                            let start_rec = cur_rec_idx;
+                            cur_rec_idx += recs_in_chunk;
+                            disk_pos += actual as u64;
+                            remaining = remaining.saturating_sub(actual as u64);
+
+                            if recs_in_chunk == 0 {
+                                spare_buf = Some(buf);
+                                continue;
+                            }
+                            if work_tx
+                                .send(MftChunk {
+                                    start_rec,
+                                    recs_in_chunk,
+                                    buf,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            *io_err_ref.lock() = Some(err);
+                            return;
+                        }
+                    }
+                }
             }
-            let to_read = (remaining as usize).min(chunk_bytes);
-            // Guarantee sector alignment on tail reads
-            let aligned_read = ((to_read + bytes_per_sector as usize - 1) / bytes_per_sector as usize)
-                * bytes_per_sector as usize;
-            let slice = &mut io_buf[..aligned_read.min(chunk_bytes)];
+        });
 
-            let actual = read_chunk_at(vol.0, disk_pos, slice)?;
-            if actual < record_size {
+        // Persistent CPU parser pool: spawned ONCE for the entire $MFT scan!
+        let shared_work_rx = Arc::new(Mutex::new(work_rx));
+        for _ in 0..parse_threads {
+            let rx = Arc::clone(&shared_work_rx);
+            let tx = done_tx.clone();
+            scope.spawn(move || loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let maybe_chunk = {
+                    let guard = rx.lock();
+                    guard.recv().ok()
+                };
+                let Some(mut chunk) = maybe_chunk else {
+                    return;
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                let count = chunk.recs_in_chunk;
+                let mut local_recs = vec![ParsedRecord::default(); count];
+                let mut local_names: Vec<u8> = Vec::with_capacity(count * 16);
+                let mut local_exts: Vec<(u32, ExtensionMerge)> = Vec::new();
+                let mut f_cnt = 0u64;
+                let mut d_cnt = 0u64;
+                let mut b_cnt = 0u64;
+
+                for i in 0..count {
+                    let off = i * record_size;
+                    parse_mft_record_slice(
+                        chunk.start_rec + i,
+                        &mut chunk.buf[off..off + record_size],
+                        &mut local_recs[i],
+                        &mut local_names,
+                        &mut local_exts,
+                        &mut f_cnt,
+                        &mut d_cnt,
+                        &mut b_cnt,
+                    );
+                }
+
+                if tx
+                    .send(ParsedChunk {
+                        start_rec: chunk.start_rec,
+                        recs: local_recs,
+                        local_names,
+                        local_exts,
+                        f_cnt,
+                        d_cnt,
+                        b_cnt,
+                        buf: chunk.buf,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            });
+        }
+        // Drop original `done_tx` & `shared_work_rx` so `done_rx` closes automatically when all workers finish.
+        drop(done_tx);
+        drop(shared_work_rx);
+
+        // Merger on main thread: immediately recycles buffers and commits parsed chunks into `tree.names`!
+        let mut parsed_total: usize = 0;
+        while let Ok(pc) = done_rx.recv() {
+            // Recycle I/O buffer to NVMe reader BEFORE merging names!
+            let _ = free_tx.send(pc.buf);
+            if cancel.load(Ordering::Relaxed) {
                 break;
             }
 
-            let usable = actual.min(to_read);
-            let recs_in_chunk = (usable / record_size).min(total_records - cur_rec_idx);
+            let count = pc.recs.len();
+            let base_off = tree.names.len() as u32;
+            tree.names.extend_from_slice(&pc.local_names);
 
-            for i in 0..recs_in_chunk {
-                let rec_num = cur_rec_idx + i;
-                let off = i * record_size;
-                let rec_slice = &mut slice[off..off + record_size];
-                parse_mft_record(
-                    rec_num,
-                    rec_slice,
-                    &mut records,
-                    &mut raw_names,
-                    &mut extensions,
-                    &mut utf16_scratch,
-                    &mut utf8_scratch,
-                    &mut files_found,
-                    &mut dirs_found,
-                    &mut bytes_found,
-                );
+            let dst = &mut records[pc.start_rec..pc.start_rec + count];
+            dst.copy_from_slice(&pc.recs);
+            for rec in dst.iter_mut() {
+                if rec.name_len > 0 {
+                    rec.name_offset = rec.name_offset.wrapping_add(base_off);
+                }
             }
 
-            cur_rec_idx += recs_in_chunk;
-            disk_pos += actual as u64;
-            remaining = remaining.saturating_sub(actual as u64);
+            for (base_idx, mut ext) in pc.local_exts {
+                if ext.name_len > 0 {
+                    ext.name_offset = ext.name_offset.wrapping_add(base_off);
+                }
+                let entry = extensions.entry(base_idx).or_default();
+                entry.size = entry.size.saturating_add(ext.size);
+                entry.allocated = entry.allocated.saturating_add(ext.allocated);
+                if ext.modified_days > entry.modified_days {
+                    entry.modified_days = ext.modified_days;
+                }
+                if ext.name_prio > entry.name_prio && ext.name_len > 0 {
+                    entry.parent_ref = ext.parent_ref;
+                    entry.name_offset = ext.name_offset;
+                    entry.name_len = ext.name_len;
+                    entry.name_prio = ext.name_prio;
+                }
+            }
 
-            // Publish lock-free telemetry
+            files_found += pc.f_cnt;
+            dirs_found += pc.d_cnt;
+            bytes_found = bytes_found.saturating_add(pc.b_cnt);
+            parsed_total += count;
+
             progress.files.store(files_found, Ordering::Relaxed);
             progress.dirs.store(dirs_found, Ordering::Relaxed);
             progress.bytes.store(bytes_found, Ordering::Relaxed);
-            let pct = ((cur_rec_idx as f64 / total_records as f64) * 88.0).min(88.0);
-            progress.progress_bp.store((pct * 100.0) as u32, Ordering::Relaxed);
+            let pct = ((parsed_total as f64 / total_records as f64) * 88.0).min(88.0);
+            progress
+                .progress_bp
+                .store((pct * 100.0) as u32, Ordering::Relaxed);
         }
-    }
+
+        // Drop channels explicitly so workers & producer unblock immediately on cancel!
+        drop(done_rx);
+        drop(free_tx);
+    });
 
     if cancel.load(Ordering::Relaxed) {
         return Err("Сканирование отменено".to_owned());
+    }
+    if let Some(err) = io_error_slot.into_inner() {
+        return Err(err);
     }
 
     // 4. Merge extension records into base records
@@ -264,6 +448,9 @@ pub fn scan_ntfs_mft(
         if bi < records.len() && (records[bi].flags & REC_IN_USE) != 0 {
             records[bi].size = records[bi].size.saturating_add(ext.size);
             records[bi].allocated = records[bi].allocated.saturating_add(ext.allocated);
+            if ext.modified_days > records[bi].modified_days {
+                records[bi].modified_days = ext.modified_days;
+            }
             if ext.name_prio > records[bi].name_prio && ext.name_len > 0 {
                 records[bi].parent_ref = ext.parent_ref;
                 records[bi].name_offset = ext.name_offset;
@@ -273,13 +460,8 @@ pub fn scan_ntfs_mft(
         }
     }
 
-    // 5. Build ultra-compact flat DiskTree arena
-    let estimated = (files_found + dirs_found + 16) as usize;
-    let root_path = format!("{letter}:\\");
-    let mut tree = DiskTree::new(root_path, estimated);
-    tree.volume_total_bytes = Some(volume_total);
-    tree.volume_free_bytes = Some(volume_free);
-    tree.engine_name = "NTFS MFT Direct".to_owned();
+    // 5. Build ultra-compact flat DiskTree arena (ZERO-COPY names: already in `tree.names`!)
+    tree.nodes.reserve((files_found + dirs_found) as usize);
 
     // Map MFT record index -> DiskTree node index (NONE = unused)
     let mut mft_to_node = vec![NONE; records.len()];
@@ -289,6 +471,7 @@ pub fn scan_ntfs_mft(
     }
 
     // Pass A: create nodes for all valid in-use records (except root record 5 and $BadClus record 8)
+    let mut ext_name_scratch = [0u8; 20];
     for (rec_idx, rec) in records.iter().enumerate() {
         if rec_idx == 5 || rec_idx == 8 || (rec.flags & REC_IN_USE) == 0 || rec.name_len == 0 {
             continue;
@@ -297,10 +480,9 @@ pub fn scan_ntfs_mft(
         let is_sys = (rec.flags & REC_SYS_META) != 0;
         let name_start = rec.name_offset as usize;
         let name_end = name_start + rec.name_len as usize;
-        if name_end > raw_names.len() {
+        if name_end > tree.names.len() {
             continue;
         }
-        let name = unsafe { std::str::from_utf8_unchecked(&raw_names[name_start..name_end]) };
 
         let mut flags = 0u8;
         if is_dir {
@@ -312,21 +494,48 @@ pub fn scan_ntfs_mft(
 
         let (ext_id, cat) = if is_dir {
             (0, FileCategory::Folder)
-        } else if is_sys {
-            let (eid, _) = tree.intern_ext(name);
-            (eid, FileCategory::System)
         } else {
-            tree.intern_ext(name)
+            // Copy just the short extension suffix (<= 17 bytes) to stack so we don't hold an
+            // immutable borrow on `tree.names` while mutably calling `tree.intern_ext`!
+            let name_bytes = &tree.names[name_start..name_end];
+            let mut dot_pos = None;
+            let search_from = name_bytes.len().saturating_sub(18);
+            for i in (search_from..name_bytes.len()).rev() {
+                if name_bytes[i] == b'.' {
+                    dot_pos = Some(i);
+                    break;
+                }
+            }
+            let (eid, mut c) = if let Some(dp) = dot_pos {
+                let tail = &name_bytes[dp..];
+                if dp > 0 && tail.len() >= 2 && tail.len() <= 17 && tail.is_ascii() {
+                    ext_name_scratch[0] = b'a';
+                    ext_name_scratch[1..1 + tail.len()].copy_from_slice(tail);
+                    let fake_name =
+                        unsafe { std::str::from_utf8_unchecked(&ext_name_scratch[..1 + tail.len()]) };
+                    tree.intern_ext(fake_name)
+                } else {
+                    (0, FileCategory::Other)
+                }
+            } else {
+                (0, FileCategory::Other)
+            };
+            if is_sys {
+                c = FileCategory::System;
+            }
+            (eid, c)
         };
 
-        let node_id = tree.push_raw_node(
+        let node_id = tree.push_raw_node_prestored(
             NONE,
-            name,
+            rec.name_offset,
+            rec.name_len,
             if is_dir { 0 } else { rec.size },
             if is_dir { 0 } else { rec.allocated },
             flags,
             ext_id,
             cat,
+            rec.modified_days,
         );
         mft_to_node[rec_idx] = node_id;
     }
@@ -354,10 +563,9 @@ pub fn scan_ntfs_mft(
         tree.nodes[parent_node as usize].first_child = node_id;
     }
 
-    // Free large temporary MFT arrays before finalization to keep peak RAM minimal!
+    // Free temporary MFT arrays before finalization to keep peak RAM minimal!
     drop(mft_to_node);
     drop(records);
-    drop(raw_names);
 
     progress.progress_bp.store(9400, Ordering::Relaxed);
     progress.set_phase("Агрегация и сортировка...");
@@ -369,14 +577,12 @@ pub fn scan_ntfs_mft(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn parse_mft_record(
+fn parse_mft_record_slice(
     rec_num: usize,
     rec: &mut [u8],
-    records: &mut [ParsedRecord],
+    out_record: &mut ParsedRecord,
     raw_names: &mut Vec<u8>,
-    extensions: &mut FxHashMap<u32, ExtensionMerge>,
-    utf16_scratch: &mut Vec<u16>,
-    utf8_scratch: &mut String,
+    local_exts: &mut Vec<(u32, ExtensionMerge)>,
     files_found: &mut u64,
     dirs_found: &mut u64,
     bytes_found: &mut u64,
@@ -409,6 +615,8 @@ fn parse_mft_record(
     let mut best_name_prio: u8 = 0;
     let mut best_name_off: u32 = 0;
     let mut best_name_len: u16 = 0;
+    let mut modified_days: u16 = 0;
+    let mut has_std_info_mtime = false;
 
     let mut pos = first_attr;
     let limit = rec.len();
@@ -427,7 +635,29 @@ fn parse_mft_record(
         let attr_name_len = rec[pos + 9];
 
         match attr_type {
-            // $FILE_NAME
+            // $STANDARD_INFORMATION (0x10): authoritative NTFS Last Modification FILETIME at [8..16]
+            0x10 if non_resident == 0 && pos + 22 <= limit => {
+                let val_len = u32::from_le_bytes([
+                    rec[pos + 16],
+                    rec[pos + 17],
+                    rec[pos + 18],
+                    rec[pos + 19],
+                ]) as usize;
+                let val_off = u16::from_le_bytes([rec[pos + 20], rec[pos + 21]]) as usize;
+                let vstart = pos + val_off;
+                if val_len >= 16 && vstart + 16 <= pos + attr_len {
+                    let v = &rec[vstart..vstart + 16];
+                    let mtime_ft = i64::from_le_bytes([
+                        v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15],
+                    ]);
+                    let d = filetime_to_days(mtime_ft);
+                    if d > 0 {
+                        modified_days = d;
+                        has_std_info_mtime = true;
+                    }
+                }
+            }
+            // $FILE_NAME (with zero-alloc pure-ASCII fast-path!)
             0x30 if non_resident == 0 && pos + 22 <= limit => {
                 let val_len = u32::from_le_bytes([
                     rec[pos + 16],
@@ -439,6 +669,15 @@ fn parse_mft_record(
                 let vstart = pos + val_off;
                 if val_len >= 66 && vstart + val_len <= pos + attr_len {
                     let v = &rec[vstart..vstart + val_len];
+                    if !has_std_info_mtime {
+                        let fn_mtime = i64::from_le_bytes([
+                            v[16], v[17], v[18], v[19], v[20], v[21], v[22], v[23],
+                        ]);
+                        let d = filetime_to_days(fn_mtime);
+                        if d > modified_days {
+                            modified_days = d;
+                        }
+                    }
                     let ns = v[65];
                     let prio = match ns {
                         3 => 4, // Win32 & DOS
@@ -455,21 +694,36 @@ fn parse_mft_record(
                                 v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
                             ]) & 0x0000_FFFF_FFFF_FFFF;
 
-                            utf16_scratch.clear();
+                            let start_off = raw_names.len();
+                            raw_names.reserve(name_chars);
+                            let mut all_ascii = true;
                             for c in 0..name_chars {
                                 let o = 66 + c * 2;
-                                utf16_scratch.push(u16::from_le_bytes([v[o], v[o + 1]]));
+                                let lo = v[o];
+                                let hi = v[o + 1];
+                                if hi == 0 && lo < 0x80 {
+                                    raw_names.push(lo);
+                                } else {
+                                    all_ascii = false;
+                                    break;
+                                }
                             }
-                            utf8_scratch.clear();
-                            for ch in std::char::decode_utf16(utf16_scratch.iter().copied()) {
-                                utf8_scratch.push(ch.unwrap_or('\u{FFFD}'));
+                            if !all_ascii {
+                                raw_names.truncate(start_off);
+                                let mut utf8_buf = [0u8; 4];
+                                let iter = (0..name_chars).map(|c| {
+                                    let o = 66 + c * 2;
+                                    u16::from_le_bytes([v[o], v[o + 1]])
+                                });
+                                for ch in std::char::decode_utf16(iter) {
+                                    let c = ch.unwrap_or('\u{FFFD}');
+                                    raw_names.extend_from_slice(c.encode_utf8(&mut utf8_buf).as_bytes());
+                                }
                             }
-
-                            if !utf8_scratch.is_empty() && utf8_scratch.len() <= u16::MAX as usize {
-                                let offset = raw_names.len() as u32;
-                                raw_names.extend_from_slice(utf8_scratch.as_bytes());
-                                best_name_off = offset;
-                                best_name_len = utf8_scratch.len() as u16;
+                            let byte_len = raw_names.len() - start_off;
+                            if byte_len > 0 && byte_len <= u16::MAX as usize {
+                                best_name_off = start_off as u32;
+                                best_name_len = byte_len as u16;
                                 best_name_prio = prio;
                                 best_parent = if p_ref <= u32::MAX as u64 {
                                     p_ref as u32
@@ -484,7 +738,6 @@ fn parse_mft_record(
             // $DATA
             0x80 if !is_dir => {
                 if non_resident == 0 {
-                    // Resident data (stored inside MFT record -> 0 extra cluster allocation)
                     if pos + 20 <= pos + attr_len {
                         let val_len = u32::from_le_bytes([
                             rec[pos + 16],
@@ -507,7 +760,6 @@ fn parse_mft_record(
                         rec[pos + 22],
                         rec[pos + 23],
                     ]);
-                    // Size fields are only valid on the initial extent (lowest_vcn == 0)
                     if lowest_vcn == 0 {
                         let attr_flags = u16::from_le_bytes([rec[pos + 12], rec[pos + 13]]);
                         let comp_unit = u16::from_le_bytes([rec[pos + 34], rec[pos + 35]]);
@@ -554,7 +806,6 @@ fn parse_mft_record(
                             logical_size = logical_size.saturating_add(real_size);
                             allocated_size = allocated_size.saturating_add(alloc);
                         } else {
-                            // Alternate Data Stream (ADS): add physical space used on disk
                             allocated_size = allocated_size.saturating_add(alloc);
                         }
                     }
@@ -567,22 +818,22 @@ fn parse_mft_record(
     }
 
     if base_ref != 0 {
-        // Extension record -> accumulate into its base record
-        if base_ref <= u32::MAX as u64 && (logical_size > 0 || allocated_size > 0 || best_name_len > 0) {
-            let entry = extensions.entry(base_ref as u32).or_default();
-            entry.size = entry.size.saturating_add(logical_size);
-            entry.allocated = entry.allocated.saturating_add(allocated_size);
-            if best_name_prio > entry.name_prio && best_name_len > 0 {
-                entry.parent_ref = best_parent;
-                entry.name_offset = best_name_off;
-                entry.name_len = best_name_len;
-                entry.name_prio = best_name_prio;
-            }
+        if base_ref <= u32::MAX as u64
+            && (logical_size > 0 || allocated_size > 0 || best_name_len > 0 || modified_days > 0)
+        {
+            local_exts.push((
+                base_ref as u32,
+                ExtensionMerge {
+                    size: logical_size,
+                    allocated: allocated_size,
+                    parent_ref: best_parent,
+                    name_offset: best_name_off,
+                    name_len: best_name_len,
+                    modified_days,
+                    name_prio: best_name_prio,
+                },
+            ));
         }
-        return;
-    }
-
-    if rec_num >= records.len() {
         return;
     }
 
@@ -598,12 +849,13 @@ fn parse_mft_record(
         rec_flags |= REC_SYS_META;
     }
 
-    records[rec_num] = ParsedRecord {
+    *out_record = ParsedRecord {
         size: logical_size,
         allocated: allocated_size,
         parent_ref: best_parent,
         name_offset: best_name_off,
         name_len: best_name_len,
+        modified_days,
         name_prio: best_name_prio,
         flags: rec_flags,
     };

@@ -8,6 +8,86 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Visual color-encoding mode for Treemap & Sunburst tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ColorMode {
+    /// Semantic file-type category palette (default).
+    #[default]
+    Category,
+    /// File modification age heatmap (hot orange = modified this week, cool indigo-slate = untouched > 1-2 years).
+    Age,
+    /// Before/After RAM snapshot comparison (coral-red = grew, emerald-green = shrank, muted = unchanged).
+    Diff,
+}
+
+/// Color a file/folder by its modification recency (`today_days - modified_days`).
+pub fn age_heatmap_color(modified_days: u16, today_days: u16, mode: ThemeMode) -> Color32 {
+    if modified_days == 0 {
+        return match mode {
+            ThemeMode::Dark => Color32::from_rgb(76, 86, 106),
+            ThemeMode::Light => Color32::from_rgb(148, 158, 178),
+        };
+    }
+    let age = today_days.saturating_sub(modified_days);
+    match mode {
+        ThemeMode::Dark => {
+            if age <= 7 {
+                Color32::from_rgb(232, 92, 74) // Hot coral: last 7 days
+            } else if age <= 30 {
+                Color32::from_rgb(228, 146, 56) // Warm amber: last 30 days
+            } else if age <= 180 {
+                Color32::from_rgb(46, 168, 162) // Teal: 1-6 months
+            } else if age <= 365 {
+                Color32::from_rgb(66, 118, 198) // Steel blue: 6-12 months
+            } else if age <= 730 {
+                Color32::from_rgb(86, 86, 150) // Cool indigo: 1-2 years
+            } else {
+                Color32::from_rgb(74, 78, 102) // Deep cold slate: > 2 years untouched
+            }
+        }
+        ThemeMode::Light => {
+            if age <= 7 {
+                Color32::from_rgb(224, 82, 66)
+            } else if age <= 30 {
+                Color32::from_rgb(218, 138, 44)
+            } else if age <= 180 {
+                Color32::from_rgb(38, 158, 152)
+            } else if age <= 365 {
+                Color32::from_rgb(62, 114, 196)
+            } else if age <= 730 {
+                Color32::from_rgb(102, 102, 168)
+            } else {
+                Color32::from_rgb(114, 120, 144)
+            }
+        }
+    }
+}
+
+/// Color a node by its byte delta against a pinned RAM `DiffSnapshot`.
+pub fn diff_delta_color(delta: i64, mode: ThemeMode) -> Color32 {
+    const MIN_SIG: i64 = 1024 * 1024; // Ignore tiny < 1 MB noise
+    match mode {
+        ThemeMode::Dark => {
+            if delta >= MIN_SIG {
+                Color32::from_rgb(220, 74, 88) // Grew -> coral red
+            } else if delta <= -MIN_SIG {
+                Color32::from_rgb(44, 174, 118) // Shrank -> emerald green
+            } else {
+                Color32::from_rgb(56, 65, 82) // Unchanged -> calm slate
+            }
+        }
+        ThemeMode::Light => {
+            if delta >= MIN_SIG {
+                Color32::from_rgb(224, 80, 94)
+            } else if delta <= -MIN_SIG {
+                Color32::from_rgb(42, 168, 112)
+            } else {
+                Color32::from_rgb(154, 164, 182)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ThemeTokens {
     pub mode: ThemeMode,

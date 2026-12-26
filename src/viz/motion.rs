@@ -187,6 +187,7 @@ pub struct LiveTileMorph {
 impl LiveTileMorph {
     pub fn reset(&mut self) {
         self.displayed.clear();
+        self.displayed.shrink_to_fit();
         self.last_frame = None;
     }
 

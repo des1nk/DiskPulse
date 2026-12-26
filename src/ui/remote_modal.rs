@@ -7,7 +7,7 @@ use crate::scanner::remote::{
     build_unc_path, disconnect_remote, discover_domain_computers, enumerate_remote_shares,
     sanitize_host, RemoteCredentials, RemoteShareInfo,
 };
-use crate::scanner::ScanTarget;
+use crate::scanner::{ScanTarget, SmbProfile};
 use crate::ui::widgets::{icon_label_button, PillTone, VectorIcon};
 use crate::viz::ThemeTokens;
 
@@ -19,6 +19,7 @@ pub struct RemoteDialogState {
     pub subpath: String,
     pub use_custom_creds: bool,
     pub fast_mode: bool,
+    pub smb_profile: SmbProfile,
     pub username: String,
     pub password: String,
     pub recent_hosts: Vec<String>,
@@ -46,6 +47,7 @@ impl Default for RemoteDialogState {
             subpath: String::new(),
             use_custom_creds: false,
             fast_mode: false,
+            smb_profile: SmbProfile::Balanced,
             username: String::new(),
             password: String::new(),
             recent_hosts: Vec::new(),
@@ -152,6 +154,7 @@ impl RemoteDialogState {
         let mut keep_open = self.open;
         let mut cancel_clicked = false;
 
+        let max_scroll_h = (ctx.screen_rect().height() - 108.0).clamp(240.0, 640.0);
         egui::Window::new("Анализ удалённого ПК в домене")
             .open(&mut keep_open)
             .collapsible(false)
@@ -163,6 +166,10 @@ impl RemoteDialogState {
                 let can_submit =
                     !sanitize_host(&self.host).is_empty() && !self.share.trim().is_empty();
                 let mut enter_submit = false;
+                egui::ScrollArea::vertical()
+                    .id_salt("remote_modal_scroll")
+                    .max_height(max_scroll_h)
+                    .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new(
                         "Подключение по протоколу SMB к административным дискам (C$, D$) или сетевым папкам компьютера в домене Windows.",
@@ -333,28 +340,113 @@ impl RemoteDialogState {
                     }
                 });
 
-                ui.add_space(6.0);
-                ui.checkbox(
-                    &mut self.fast_mode,
-                    "Быстрый обзор (пропустить WinSxS, DriverStore, node_modules и мелкие кэши)",
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "В 3–5× быстрее по медленной сети 100 Мбит/с. В обычном режиме крупные папки всё равно идут первыми.",
-                    )
-                    .size(10.8)
-                    .color(tokens.text_muted),
-                );
-
                 ui.add_space(8.0);
+                // Clean automatic optimal-mode summary (no clutter by default!)
+                let mode_summary = match (self.smb_profile, self.fast_mode) {
+                    (SmbProfile::Balanced, false) => {
+                        "Оптимальный (авто — быстро, точно и безопасно для сети)"
+                    }
+                    (SmbProfile::Balanced, true) => "Оптимальный + Быстрый обзор (без кэшей)",
+                    (SmbProfile::Gentle, false) => "Щадящий (6 потоков, минимум нагрузки на сеть)",
+                    (SmbProfile::Gentle, true) => "Щадящий + Быстрый обзор (без кэшей)",
+                    (SmbProfile::Fast, false) => "Ускоренный (20 потоков, для 1 Гбит/с LAN)",
+                    (SmbProfile::Fast, true) => "Ускоренный + Быстрый обзор (без кэшей)",
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Режим:")
+                            .strong()
+                            .size(12.0)
+                            .color(tokens.text_primary),
+                    );
+                    ui.label(
+                        egui::RichText::new(mode_summary)
+                            .size(11.5)
+                            .color(tokens.success),
+                    );
+                });
+
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Дополнительные параметры сети и скорости")
+                        .size(11.5)
+                        .color(tokens.text_secondary),
+                )
+                .id_salt("remote_adv_opts")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.add_space(3.0);
+                    ui.checkbox(
+                        &mut self.fast_mode,
+                        "Быстрый обзор (пропустить WinSxS, DriverStore, node_modules и мелкие кэши)",
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "В 3–5× меньше сетевых запросов на 100 Мбит/с. Пропущенную папку можно досканировать отдельно через ПКМ.",
+                        )
+                        .size(10.8)
+                        .color(tokens.text_muted),
+                    );
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Профиль нагрузки на сеть (SMB / корпоративный NDR)")
+                            .strong()
+                            .size(11.5)
+                            .color(tokens.text_primary),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for prof in [SmbProfile::Gentle, SmbProfile::Balanced, SmbProfile::Fast] {
+                            let active = self.smb_profile == prof;
+                            let resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(prof.short_label())
+                                            .size(11.5)
+                                            .color(if active {
+                                                egui::Color32::WHITE
+                                            } else {
+                                                tokens.text_primary
+                                            }),
+                                    )
+                                    .fill(if active {
+                                        tokens.accent
+                                    } else {
+                                        tokens.bg_elevated
+                                    })
+                                    .min_size(Vec2::new(124.0, crate::ui::widgets::BAR_BTN_H)),
+                                )
+                                .on_hover_text(prof.label());
+                            if resp.clicked() {
+                                self.smb_profile = prof;
+                            }
+                        }
+                    });
+                    let prof_hint = match self.smb_profile {
+                        SmbProfile::Gentle => "6 потоков + мягкая пауза 2 мс: минимум пакетов/с, незаметно для NDR/IDS и диска пользователя.",
+                        SmbProfile::Balanced => "Оптимальный выбор по умолчанию: 12 потоков с крупными 64 КБ пакетами FileFullDirectoryInfo — быстро и без сетевых всплесков.",
+                        SmbProfile::Fast => "20 потоков с 64 КБ пакетами: быстрее на 1 Гбит/с LAN при стандартной политике сети.",
+                    };
+                    ui.label(
+                        egui::RichText::new(prof_hint)
+                            .size(10.8)
+                            .color(tokens.text_muted),
+                    );
+                });
+
+                ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
 
                 // Credentials block (Domain SSO by default)
+                let prev_creds = self.use_custom_creds;
                 ui.checkbox(
                     &mut self.use_custom_creds,
                     "Указать учётные данные вручную (по умолчанию используется доменный SSO)",
                 );
+                if prev_creds && !self.use_custom_creds {
+                    self.password.clear();
+                }
                 if self.use_custom_creds {
                     ui.add_space(4.0);
                     egui::Grid::new("remote_creds_grid")
@@ -411,7 +503,10 @@ impl RemoteDialogState {
                         });
                     });
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+                }); // end ScrollArea
+
+                ui.add_space(6.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(ui.available_width(), crate::ui::widgets::BAR_BTN_H),
                     egui::Layout::right_to_left(egui::Align::Center),
@@ -456,6 +551,9 @@ impl RemoteDialogState {
                 );
             });
 
+        if cancel_clicked {
+            self.password.clear();
+        }
         if start_target.is_some() || cancel_clicked {
             keep_open = false;
         }
@@ -475,6 +573,7 @@ impl RemoteDialogState {
             subpath: self.subpath.trim().to_owned(),
             credentials: self.build_creds(),
             fast_mode: self.fast_mode,
+            smb_profile: self.smb_profile,
         }
     }
 }

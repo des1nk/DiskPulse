@@ -89,14 +89,15 @@ pub fn export_html_report(
         }
     }
 
-    // Categories breakdown
+    // Categories breakdown (strictly scoped to `scope_idx` so subfolder percentages always total 100%!)
+    let scoped_cats = tree.scoped_category_stats(scope_idx);
     json.push_str(",\"cats\":[");
     let mut first_cat = true;
     for cat in FileCategory::ALL {
         if cat == FileCategory::Folder {
             continue;
         }
-        let st = tree.category_stats[cat as usize];
+        let st = scoped_cats[cat as usize];
         let sz = match metric {
             SizeMetric::Logical => st.size,
             SizeMetric::Allocated => st.allocated,
@@ -129,9 +130,15 @@ pub fn export_html_report(
     let mut budget = MAX_REPORT_NODES;
     serialize_tree_node(tree, scope_idx, metric, 0, scope_size, &mut budget, &mut json);
 
-    // Top 100 largest files (scoped to `scope_idx` if drilled down, or global `largest_files` at root!)
+    // Top 100 largest files & Top 40 extensions (strictly scoped to `scope_idx`!)
+    let (top_ids, scoped_exts_owned) = if scope_idx == 0 {
+        (collect_top_files_in_scope(tree, 0, metric, 100), None)
+    } else {
+        let (files, exts) = tree.scoped_top_files_and_exts(scope_idx, metric, 100);
+        (files, Some(exts))
+    };
+
     json.push_str(",\"topFiles\":[");
-    let top_ids = collect_top_files_in_scope(tree, scope_idx, metric, 100);
     for (i, &nid) in top_ids.iter().enumerate() {
         if i > 0 {
             json.push(',');
@@ -153,17 +160,18 @@ pub fn export_html_report(
     }
     json.push(']');
 
-    // Top 40 extensions
+    // Top 40 extensions (scoped to `scope_idx` so subfolder extension shares never exceed 100%!)
+    let ext_slice = scoped_exts_owned.as_deref().unwrap_or(&tree.ext_stats);
     json.push_str(",\"exts\":[");
-    let mut ext_indices: Vec<usize> = (0..tree.ext_stats.len()).collect();
+    let mut ext_indices: Vec<usize> = (0..ext_slice.len()).collect();
     ext_indices.sort_unstable_by(|&a, &b| {
         let sa = match metric {
-            SizeMetric::Logical => tree.ext_stats[a].size,
-            SizeMetric::Allocated => tree.ext_stats[a].allocated,
+            SizeMetric::Logical => ext_slice[a].size,
+            SizeMetric::Allocated => ext_slice[a].allocated,
         };
         let sb = match metric {
-            SizeMetric::Logical => tree.ext_stats[b].size,
-            SizeMetric::Allocated => tree.ext_stats[b].allocated,
+            SizeMetric::Logical => ext_slice[b].size,
+            SizeMetric::Allocated => ext_slice[b].allocated,
         };
         sb.cmp(&sa)
     });
@@ -172,7 +180,7 @@ pub fn export_html_report(
         if i > 0 {
             json.push(',');
         }
-        let st = &tree.ext_stats[ei];
+        let st = &ext_slice[ei];
         let sz = match metric {
             SizeMetric::Logical => st.size,
             SizeMetric::Allocated => st.allocated,
@@ -794,5 +802,14 @@ mod tests {
         let fname = suggested_report_filename(r"\\PC-01\C$\Users", "html");
         assert!(fname.starts_with("DiskPulse_PC_01_C_Users_"));
         assert!(fname.ends_with(".html"));
+
+        // Subfolder HTML report must strictly scope `cats`, `topFiles`, and `exts` to the subfolder!
+        let other = tree.add_child(0, "OtherBig", 0, 0, FLAG_IS_DIR);
+        tree.add_child(other, "outside.mp4", 99_000_000_000, 99_000_000_000, 0);
+        tree.finalize(SizeMetric::Logical);
+        let sub_html = export_html_report(&tree, users, SizeMetric::Logical, false);
+        assert!(sub_html.contains("doc_000.pdf"));
+        assert!(!sub_html.contains("outside.mp4"));
+        assert!(!sub_html.contains("\".mp4\""));
     }
 }
